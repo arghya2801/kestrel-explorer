@@ -64,6 +64,19 @@ block (disk, network, shell extensions) runs off the UI thread.
 - **Moves are never half done.** Closing the window while files are copying keeps the process
   alive until the copy finishes.
 
+## Install
+
+Download from [Releases](https://github.com/arghya2801/kestrel-explorer/releases/latest)
+(Windows 10/11, 64-bit):
+
+- **`Kestrel-<version>-setup.exe`**: installer. Installs for your user without admin rights (or
+  for all users if you choose), adds a Start menu entry and an uninstaller.
+- **`Kestrel-<version>-portable.zip`**: just `kestrel.exe`; unzip anywhere and run.
+
+The exe isn't code-signed, so Windows SmartScreen may say "Windows protected your PC" the first
+time: click **More info**, then **Run anyway**. Settings live in `%LOCALAPPDATA%\Kestrel` and are
+kept when you uninstall.
+
 ## Build
 
 Requires Windows 10/11, Rust (stable, MSVC toolchain) and the Visual Studio Build Tools.
@@ -72,6 +85,15 @@ Requires Windows 10/11, Rust (stable, MSVC toolchain) and the Visual Studio Buil
 cargo build --release
 target\release\kestrel.exe [folder]
 ```
+
+To build the installer yourself, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run
+`iscc /DAppVersion=1.1.0 installer\kestrel.iss` after the release build; it writes to `dist\`.
+
+## Release
+
+Bump the version in `Cargo.toml` and `res/app.rc`, commit, then push a tag `v<version>`. The
+Release workflow builds on Windows, runs the unit tests, and publishes the installer, portable zip,
+debug symbols and checksums as a GitHub release.
 
 ## Tests
 
