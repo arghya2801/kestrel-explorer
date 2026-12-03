@@ -65,6 +65,43 @@ The expanded stress runner mixes navigation, search/filter, tabs, split panes, p
 Settings/theme changes and secondary windows while files change on disk. It compares resources
 after returning to the same layout at warm-up and completion.
 
+### develop against v1.4.0, 2026-12-04
+
+Release builds of both on the same desktop, runs alternated. develop has the audit fixes,
+editor/history, SFTP and the column view. Caches were warm; no cold-cache run.
+
+| Measurement | v1.4.0 (6bcec9f) | develop |
+|---|---|---|
+| First paint, 14 launches | median 162 ms (154 to 217) | median 166 ms (157 to 199) |
+| Working set at first paint | about 16.9 MB | about 17.0 MB |
+| Release executable | 1,654,272 bytes | 1,972,224 bytes (+19%: SFTP, pseudo-console, columns) |
+| 100,001 files: list / name sort | 68 to 77 ms / 22 to 25 ms | 67 to 73 ms / 22 to 25 ms |
+| Filter typed one key at a time, 12 keys, 100,001 files | 367 to 384 ms (sort + filter per key) | 383 to 407 ms |
+| Same, filtering an order sorted once | 98 to 102 ms | 116 to 123 ms |
+| Date groups, 100,001 files: worker / list's second pass | 36 to 40 ms / 34 to 38 ms | 36 to 40 ms / 35 to 38 ms |
+| 120-second stress: actions, file changes | 1,008, 43,153 | 918, 43,291 |
+| Longest UI interval | 1.258 s | 1.271 s |
+| Handles / GDI / USER after warm-up | -23 / +2 / -2 | -17 / +1 / -1 |
+
+The filter-only path is the same code in both builds and was 15 to 20% slower in develop in
+every run; the difference is probably code layout in the optimized build, about 1.5 ms per key
+at 100,001 files. The longest UI intervals in both stress runs are the Settings theme change
+(release check 5), not refreshes: the file churn didn't produce long stalls. On a folder of
+4,933 items (System32) every timing above stays under 7 ms except sort + filter per key
+(2.3 ms each).
+
+Decisions for the audit's measured items:
+
+- 11 (reuse the sorted order while filtering): not now. It saves about 23 ms per key at
+  100,001 files, on a worker thread, and about 2 ms at 5,000. Worth it only for folders far
+  larger than these.
+- 14 (minimum interval between automatic refreshes): not now. 43,000 file changes in two minutes
+  caused no refresh stall in either build.
+- 16 (date groups computed once): not now. The list's second pass costs 35 ms on the UI thread
+  at 100,001 grouped files and 2 ms at 5,000.
+- 17 (slow drag providers): not measured. Synthetic drags don't start in this environment;
+  it stays with issue #32 for a check on a real machine.
+
 ## Historical v1.0 measurements
 
 - First paint took 54 to 70 ms warm, with an 80 ms first launch recorded at the time.

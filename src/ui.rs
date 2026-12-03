@@ -962,10 +962,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_NOTIFY => {
-                let hdr = &*(lp.0 as *const NMHDR);
-                columns::on_notify(hdr, lp)
-                    .or_else(|| on_notify(hdr, lp))
-                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+                on_notify(&*(lp.0 as *const NMHDR), lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
             }
             WM_COMMAND => {
                 // Only clicks on our buttons and menu picks. Edit controls (the address
@@ -2982,6 +2979,10 @@ fn apply_prefs(hwnd: HWND) {
         return;
     }
     let views = with_app(|a| a.views().map(|v| (v.id, v.list)).collect::<Vec<_>>()).unwrap_or_default();
+    // The columns keep the file list's row height.
+    for list in with_app(|a| columns::lists(&a.columns)).unwrap_or_default() {
+        panes::apply_prefs(list);
+    }
     for (id, list) in views {
         panes::apply_prefs(list);
         if let Some(job) = with_view(id, |v| v.browser.resort_job()).flatten() {

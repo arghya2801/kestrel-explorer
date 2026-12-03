@@ -96,6 +96,7 @@ pub(super) fn apply(hwnd: HWND, palette: Palette) {
         for &list in &lists {
             style_list(list, palette);
         }
+        super::columns::theme(dark);
         let _ = SetWindowTheme(tree, style(w!("Explorer"), w!("DarkMode_Explorer")), None);
         if let Some(tips) = with_app(|a| a.tips) {
             let _ = SetWindowTheme(tips, style(PCWSTR::null(), w!("DarkMode_Explorer")), None);
