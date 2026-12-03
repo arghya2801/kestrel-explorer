@@ -60,6 +60,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     e("Files", "File operations", "", OPERATIONS),
     e("View", "Details", "", DETAILS),
     e("View", "Thumbnails", "Ctrl+mouse wheel", GRID),
+    e("View", "Columns: parent folders on the left", "", COLUMNS_VIEW),
     e("View", "Hidden items", "Ctrl+H", HIDDEN),
     e("View", "Preview pane", "Alt+P", PREVIEW),
     e("View", "Group by date", "", GROUP),

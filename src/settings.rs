@@ -35,6 +35,8 @@ pub struct Settings {
     pub unpinned: Vec<PathBuf>,
     /// Tabs listed in a column at the right instead of along the top.
     pub vertical_tabs: bool,
+    /// View > Columns: parent folders as columns left of the file list.
+    pub column_view: bool,
     /// The vertical tab column's width in 96-DPI pixels, once its edge was dragged.
     pub tabs_width: Option<i32>,
     /// The vertical tab column shrunk to a strip of badges.
@@ -73,6 +75,7 @@ impl Default for Settings {
             pins: Vec::new(),
             unpinned: Vec::new(),
             vertical_tabs: false,
+            column_view: false,
             tabs_width: None,
             tabs_collapsed: false,
             recent: Vec::new(),
@@ -167,6 +170,7 @@ impl Settings {
                     }
                 }
                 "vertical_tabs" => s.vertical_tabs = flag(value).unwrap_or(false),
+                "column_view" => s.column_view = flag(value).unwrap_or(false),
                 "tabs_width" => s.tabs_width = value.parse().ok().filter(|&w: &i32| w > 0),
                 "tabs_collapsed" => s.tabs_collapsed = flag(value).unwrap_or(false),
                 "folder_sort" => {
@@ -247,6 +251,7 @@ impl Settings {
             out += &format!("unpin={}\n", encode_path(p));
         }
         out += &format!("vertical_tabs={}\n", self.vertical_tabs);
+        out += &format!("column_view={}\n", self.column_view);
         if let Some(w) = self.tabs_width {
             out += &format!("tabs_width={w}\n");
         }
@@ -433,6 +438,7 @@ mod tests {
             pins: vec![PathBuf::from(r"C:\pinned,=Ü")],
             unpinned: vec![PathBuf::from(r"C:\Users\me\Music")],
             vertical_tabs: true,
+            column_view: true,
             tabs_width: Some(180),
             tabs_collapsed: true,
             recent: vec![PathBuf::from(r"D:\recent")],

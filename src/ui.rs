@@ -48,6 +48,7 @@ use crate::{crash, format, shell};
 
 mod breadcrumbs;
 mod chrome;
+mod columns;
 mod commands;
 mod dark;
 mod dialogs;
@@ -185,6 +186,12 @@ enum Event {
         token: u64,
         shown: preview::Shown,
     },
+    /// View > Columns: one column's subfolders.
+    ColumnListed {
+        generation: u64,
+        column: usize,
+        names: Vec<String>,
+    },
     /// A search is running; this many matches so far.
     SearchProgress {
         generation: u64,
@@ -301,6 +308,8 @@ struct App {
     palette: Palette,
     brushes: Option<dark::Brushes>,
     preview: preview::Pane,
+    /// View > Columns.
+    columns: columns::Columns,
     live_listers: Arc<AtomicUsize>,
     tree: HWND,
     nodes: Vec<tree::Node>,
@@ -357,6 +366,7 @@ impl App {
             b2,
         ];
         controls.extend(self.views().filter(|v| v.id != self.view.id).map(|v| v.list));
+        controls.extend(columns::lists(&self.columns));
         controls.extend(self.views().map(|v| v.label));
         controls.extend(&self.toolbar);
         controls.push(self.address_edit_button);
@@ -548,6 +558,8 @@ pub fn create_main_window(start: &Path, settings: &Settings) -> Result<HWND> {
         let tab_list = tabbar::create_list(hwnd)?;
         startup_mark("sidebar controls");
         let preview_pane = preview::create(hwnd)?;
+        let column_view = columns::create(hwnd, settings.column_view)?;
+        set_font(&columns::lists(&column_view), font);
         startup_mark("preview controls");
         let toolbar_buttons = toolbar::create(hwnd)?;
         startup_mark("toolbar controls");
@@ -635,6 +647,7 @@ pub fn create_main_window(start: &Path, settings: &Settings) -> Result<HWND> {
                 palette: Palette::new(false),
                 brushes: None,
                 preview: preview_pane,
+                columns: column_view,
                 filter,
                 syncing_filter: false,
                 live_listers: Arc::new(AtomicUsize::new(0)),
@@ -974,6 +987,9 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     update_chrome();
                     return LRESULT(0);
                 }
+                if from != 0 && columns::on_command(id, code as u32) {
+                    return LRESULT(0);
+                }
                 let from_button = with_app(|a| {
                     a.buttons
                         .iter()
@@ -1028,7 +1044,7 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 dark::label_colors(HDC(wp.0 as _), active)
                     .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
             }
-            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
                 dark::edit_colors(HDC(wp.0 as _)).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
             }
             // The background and the drawn chrome (fields, separators) go to the screen in one
@@ -1579,6 +1595,7 @@ fn apply(ev: Event) {
         }
         Event::Message(text) => set_status(&text),
         Event::Preview { token, shown } => preview::finish(token, shown),
+        Event::ColumnListed { generation, column, names } => columns::on_listed(generation, column, names),
         Event::SearchProgress { generation, found } => {
             if with_app(|a| a.view.browser.generation() == generation && a.view.browser.is_loading())
                 == Some(true)
@@ -1854,6 +1871,7 @@ fn current_settings(hwnd: HWND) -> Option<Settings> {
             pins: a.pins.clone(),
             unpinned: a.unpinned.clone(),
             vertical_tabs: a.vertical_tabs,
+            column_view: a.columns.on,
             tabs_width: a.tab_list_width,
             tabs_collapsed: a.tabs_collapsed,
             recent: a.recent.clone(),
@@ -2380,6 +2398,7 @@ fn refresh_view(id: u64, select: &[usize], new_folder: bool, focus: Option<&[u16
 
 /// Title, address bar, button states and status text from the browser.
 fn update_chrome() {
+    columns::update();
     let Some((hwnd, buttons, enabled, title, filter, filter_text)) = with_app(|a| {
         let b = &a.view.browser;
         let full = crate::prefs::get().full_path_title;
@@ -2761,16 +2780,19 @@ fn layout(hwnd: HWND) {
         {
             let _ = ShowWindow(other, if enabled { SW_SHOWNA } else { SW_HIDE });
             if enabled {
+                columns::layout(hwnd, 0, 0, 0, 0, false);
                 let width = (rest - preview_space - gap).max(0);
                 let left_width = width * ratio.clamp(100, 900) / 1000;
                 let (left, right) = if right { (other, list) } else { (list, other) };
                 let _ = MoveWindow(left, split + gap, top, left_width, h, true);
                 let _ = MoveWindow(right, split + gap + left_width + gap, top, width - left_width, h, true);
             } else {
-                let _ = MoveWindow(list, split + gap, top, rest - preview_space, h, true);
+                let cols = columns::layout(hwnd, split + gap, top, rest - preview_space, h, true);
+                let _ = MoveWindow(list, split + gap + cols, top, rest - preview_space - cols, h, true);
             }
         } else {
-            let _ = MoveWindow(list, split + gap, top, rest - preview_space, h, true);
+            let cols = columns::layout(hwnd, split + gap, top, rest - preview_space, h, true);
+            let _ = MoveWindow(list, split + gap + cols, top, rest - preview_space - cols, h, true);
         }
         if let Some(pane) = with_app(|a| a.preview.hwnd) {
             let _ = MoveWindow(pane, inner - preview_w, top, preview_w, h, true);
