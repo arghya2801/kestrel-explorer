@@ -54,7 +54,11 @@ fn active_label(p: &Palette) -> u32 {
 pub(super) fn apply(hwnd: HWND, palette: Palette) {
     let Some((lists, tree, strip, status, address, filter, buttons)) = with_app(|a| {
         (
-            a.views().map(|v| v.list).chain(std::iter::once(a.tab_list)).collect::<Vec<_>>(),
+            a.views()
+                .map(|v| v.list)
+                .chain(std::iter::once(a.tab_list))
+                .chain(super::columns::lists(&a.columns))
+                .collect::<Vec<_>>(),
             a.tree,
             a.tab_strip,
             a.status,

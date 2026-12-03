@@ -3022,35 +3022,26 @@ fn columns_show_the_parents_and_picking_one_opens_it() {
     assert!(pump_until(WAIT, || rows(list) == ["inside.txt"]));
     command(hwnd, ui::toolbar::COLUMNS_VIEW);
     let column = |i: i32| unsafe { GetDlgItem(Some(hwnd), 280 + i) }.unwrap();
-    let items = |lb: HWND| -> (Vec<String>, isize) {
-        let n = unsafe { SendMessageW(lb, LB_GETCOUNT, None, None) }.0.max(0) as usize;
-        let names = (0..n)
-            .map(|i| {
-                let mut buf = [0u16; 260];
-                let len = unsafe {
-                    SendMessageW(lb, LB_GETTEXT, Some(WPARAM(i)), Some(LPARAM(buf.as_mut_ptr() as isize)))
-                };
-                String::from_utf16_lossy(&buf[..len.0.max(0) as usize])
-            })
-            .collect();
-        (names, unsafe { SendMessageW(lb, LB_GETCURSEL, None, None) }.0)
+    // Each column is a list view like the file list: its rows, and which one is selected. The
+    // folder on the path is tinted, not selected: none is, until a click.
+    let items = |lv: HWND| -> (Vec<String>, isize) {
+        let selected = unsafe {
+            SendMessageW(lv, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_SELECTED as isize)))
+        };
+        (rows(lv), selected.0)
     };
     let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     // Three parents, farthest first: the temp folder, a, then b. The last two hold our folders.
-    assert!(pump_until(WAIT, || items(column(2)) == (names(&["c", "other"]), 0)), "{:?}", items(column(2)));
-    assert!(pump_until(WAIT, || items(column(1)) == (names(&["b", "sibling"]), 0)), "{:?}", items(column(1)));
+    assert!(pump_until(WAIT, || items(column(2)) == (names(&["c", "other"]), -1)), "{:?}", items(column(2)));
+    assert!(pump_until(WAIT, || items(column(1)) == (names(&["b", "sibling"]), -1)), "{:?}", items(column(1)));
     // The test window itself stays hidden: check the columns' own visible flag.
     let shown = |lb: HWND| unsafe { GetWindowLongW(lb, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
     assert!(shown(column(2)) && shown(column(0)));
 
     // Picking "other" in b's column opens it; the columns keep the same parents.
-    unsafe {
-        SendMessageW(column(2), LB_SETCURSEL, Some(WPARAM(1)), None);
-        let wp = WPARAM(((LBN_SELCHANGE as usize) << 16) | 282);
-        SendMessageW(hwnd, WM_COMMAND, Some(wp), Some(LPARAM(column(2).0 as isize)));
-    }
+    select_row(column(2), 1);
     assert!(pump_until(WAIT, || rows(list) == ["there.txt"]), "{:?}", rows(list));
-    assert!(pump_until(WAIT, || items(column(2)) == (names(&["c", "other"]), 1)), "{:?}", items(column(2)));
+    assert!(pump_until(WAIT, || items(column(2)) == (names(&["c", "other"]), -1)), "{:?}", items(column(2)));
 
     // Off again: the columns hide, and the window remembers it's off.
     command(hwnd, ui::toolbar::COLUMNS_VIEW);

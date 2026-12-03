@@ -962,7 +962,10 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 LRESULT(0)
             }
             WM_NOTIFY => {
-                on_notify(&*(lp.0 as *const NMHDR), lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+                let hdr = &*(lp.0 as *const NMHDR);
+                columns::on_notify(hdr, lp)
+                    .or_else(|| on_notify(hdr, lp))
+                    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
             }
             WM_COMMAND => {
                 // Only clicks on our buttons and menu picks. Edit controls (the address
@@ -986,9 +989,6 @@ fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                         spawn_sort(job);
                     }
                     update_chrome();
-                    return LRESULT(0);
-                }
-                if from != 0 && columns::on_command(id, code as u32) {
                     return LRESULT(0);
                 }
                 let from_button = with_app(|a| {
