@@ -36,6 +36,7 @@ pub(super) const ENTRIES: &[Entry] = &[
     e("Go", "Show the open folder in the sidebar", "Ctrl+Shift+E", REVEAL),
     e("Go", "Pin this folder to Quick access", "", PIN),
     e("Go", "Open a terminal here", "", TERMINAL),
+    e("Go", "SFTP servers: add, change or open a saved server", "", SERVERS),
     e("Files", "Open", "Enter", CMD_OPEN),
     e("Files", "Open in a new tab", "Middle-click", CMD_OPEN_NEW_TAB),
     e("Files", "Open in the other pane", "", CMD_OPEN_OTHER_PANE),

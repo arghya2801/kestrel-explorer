@@ -349,7 +349,8 @@ pub fn rememberable(path: &Path) -> bool {
     if text.contains("://") || text.contains(['\r', '\n', '\0']) {
         return false;
     }
-    if crate::places::is_this_pc(path) {
+    // A server folder names its saved profile; credentials stay in Credential Manager.
+    if crate::places::is_this_pc(path) || crate::sftp::split(path).is_some() {
         return true;
     }
     if let Some(rest) = text.strip_prefix(r"\\") {

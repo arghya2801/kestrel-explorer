@@ -69,6 +69,8 @@ pub const GROUP_NONE: usize = 259;
 pub const GROUP_DATE: usize = 260;
 /// Narrows the vertical tab column to badges, or widens it again.
 pub const TABS_COLLAPSE: usize = 261;
+/// The SFTP servers window.
+pub const SERVERS: usize = 262;
 const RELEASES: &str = "https://github.com/arghya2801/kestrel-explorer/releases/latest";
 
 /// Logical y where the toolbar row ends and the tab strip starts.
@@ -227,9 +229,14 @@ pub(super) fn execute(id: usize) -> bool {
                 }
             });
         }
+        SERVERS => super::servers::open(hwnd),
         TERMINAL => {
             if let Some((dir, events)) = with_app(|a| {
-                let dir = a.view.browser.dir().filter(|d| !crate::places::is_this_pc(d))?;
+                let dir = a
+                    .view
+                    .browser
+                    .dir()
+                    .filter(|d| !crate::places::is_this_pc(d) && !crate::sftp::is_remote(d))?;
                 Some((dir.to_path_buf(), a.events.clone()))
             })
             .flatten()
@@ -499,6 +506,7 @@ fn fill(menu: HMENU, kind: usize) {
                 item(menu, commands::CMD_MORE_OPTIONS, "&Windows context menu", false);
                 separator(menu);
                 item(menu, TERMINAL, "Open &terminal here", false);
+                item(menu, SERVERS, "SFTP ser&vers…", false);
                 item(menu, OPERATIONS, "File &operations", false);
                 item(menu, NEW_WINDOW, "New &window", false);
             }

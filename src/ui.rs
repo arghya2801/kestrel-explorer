@@ -58,6 +58,7 @@ mod palette;
 mod panes;
 mod preview;
 mod rename;
+mod servers;
 mod tabbar;
 pub mod toolbar;
 pub use commands::{
@@ -1709,7 +1710,9 @@ fn spawn_list(job: ListJob) {
         .unwrap_or_else(|| Err(io::Error::other("internal error while listing")));
         // Rows first: the free-space lookup can block on a slow share. It keeps the slot, which
         // is free again before the last event goes out, so queued listings can start.
-        if result.is_ok() && query.is_none() && !cancel.load(Ordering::SeqCst) {
+        // A server folder has no local volume to ask about.
+        let local = !crate::sftp::is_remote(&dir);
+        if result.is_ok() && query.is_none() && local && !cancel.load(Ordering::SeqCst) {
             events.send(Event::Listed { generation, result });
             let free = crash::guard(|| crate::listing::free_space(&dir)).flatten();
             drop(_done);
@@ -1997,7 +2000,8 @@ fn watch_view(view: u64) {
         return;
     };
     // This PC is no folder; drives coming and going refresh it instead (`on_device_change`).
-    if crate::places::is_this_pc(&dir) {
+    // A server folder isn't watched: F5 or Kestrel's own changes refresh it.
+    if crate::places::is_this_pc(&dir) || crate::sftp::is_remote(&dir) {
         return;
     }
     let ready = events.clone();
@@ -2106,7 +2110,10 @@ fn refresh_devices() {
 fn calculate_folder_sizes() {
     let Some((view, run, dir, names, events, cancel)) = with_app(|a| {
         let v = &mut a.view;
-        let s = v.browser.snapshot().filter(|s| !crate::places::is_this_pc(&s.dir))?;
+        let s = v
+            .browser
+            .snapshot()
+            .filter(|s| !crate::places::is_this_pc(&s.dir) && !crate::sftp::is_remote(&s.dir))?;
         let names: Vec<Vec<u16>> = v
             .browser
             .order
@@ -2193,6 +2200,20 @@ fn open_file(path: PathBuf) {
         return;
     };
     spawn("open", move || {
+        // A server file opens from a downloaded copy; changes to it stay on this PC.
+        let path = if crate::sftp::is_remote(&path) {
+            events.send(Event::Message(format!("Downloading {}…", path.display())));
+            match crash::guard(|| crate::sftp::download_to_temp(&path)) {
+                Some(Ok(local)) => {
+                    events.send(Event::Message(String::new()));
+                    local
+                }
+                Some(Err(e)) => return events.send(Event::Message(format!("Couldn't download: {e}"))),
+                None => return events.send(Event::Message("Internal error while downloading.".into())),
+            }
+        } else {
+            path
+        };
         let ev = match crash::guard(|| shell::open(&path, HWND(hwnd as _))) {
             Some(Ok(Some(dir))) => Event::Navigate { generation, dir },
             Some(Ok(None)) => return,

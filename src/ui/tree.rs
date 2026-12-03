@@ -71,6 +71,16 @@ pub(super) fn populate() -> usize {
             a.nodes[network].state = State::Unloaded;
         });
     }
+    // Saved SFTP servers, each opening at its start folder; folders load when expanded.
+    let servers = crate::sftp::profiles();
+    if !servers.is_empty() {
+        let group = insert(None, "SFTP servers", None, true);
+        with_app(|a| a.nodes[group].state = State::Loaded);
+        for p in servers {
+            insert(Some(group), &p.name, Some(p.home()), true);
+        }
+        expand(group);
+    }
     pc
 }
 
@@ -355,7 +365,14 @@ fn start_loading(node: usize) {
             if network {
                 crate::network::computers()
             } else if let Some(path) = &path {
-                if crate::network::server_of(path).is_some() {
+                if crate::sftp::is_remote(path) {
+                    crate::sftp::with_session(path, |s| s.list(path)).map(|s| {
+                        (0..s.len())
+                            .filter(|&i| s.is_dir(i) && (show_hidden || !s.is_hidden(i)))
+                            .map(|i| s.name_string(i))
+                            .collect()
+                    })
+                } else if crate::network::server_of(path).is_some() {
                     crate::network::list_location(path, &|| false).map(|s| {
                         (0..s.len())
                             .filter(|&i| show_hidden || !s.is_hidden(i))

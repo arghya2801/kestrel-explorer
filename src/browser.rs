@@ -226,7 +226,9 @@ impl Browser {
         if query.is_empty() {
             return None;
         }
-        let dir = self.dir().filter(|d| !crate::places::is_this_pc(d))?.to_path_buf();
+        // Subfolder search reads the disk; the filter box still works on a server folder.
+        let dir =
+            self.dir().filter(|d| !crate::places::is_this_pc(d) && !crate::sftp::is_remote(d))?.to_path_buf();
         let at = Location { dir, query: Some(query.to_string()) };
         let nav = if self.location().as_ref() == Some(&at) { Nav::Refresh } else { Nav::Go };
         Some(self.start(at, nav))
@@ -654,6 +656,11 @@ pub fn parse_location(input: &str, current: Option<&Path>) -> Option<PathBuf> {
     }
     if crate::places::is_shell_device(Path::new(&s)) {
         return Some(PathBuf::from(s));
+    }
+    // A saved SFTP server: `sftp:NAME\dir` or `sftp:NAME/dir`.
+    if crate::sftp::is_remote(Path::new(&s)) {
+        let (profile, remote) = crate::sftp::split(Path::new(&s.replace('/', "\\")))?;
+        return Some(crate::sftp::path(&profile, &remote));
     }
     let b = s.as_bytes();
     // A computer on the network: `\\srv` lists its shares.

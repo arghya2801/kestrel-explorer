@@ -66,6 +66,10 @@ pub(super) fn run(cmd: usize) -> bool {
     if (CHANGES_FILES.contains(&cmd) || seven_zip.is_some()) && on_this_pc() {
         return true;
     }
+    if (LOCAL_ONLY.contains(&cmd) || seven_zip.is_some()) && on_remote() {
+        set_status("That works on files on this PC, not on a server.");
+        return true;
+    }
     if let Some(action) = seven_zip {
         run_seven_zip(action);
         return true;
@@ -167,7 +171,12 @@ fn run_seven_zip(action: crate::sevenzip::Action) {
 /// on disk (not drives, nor the inside of a .zip shown as a folder).
 unsafe fn add_seven_zip(menu: HMENU, selected: &[(PathBuf, bool)]) {
     let in_zip = current_dir().is_some_and(|d| d.ancestors().any(crate::shell::is_zip));
-    if crate::sevenzip::install_dir().is_none() || selected.is_empty() || on_this_pc() || in_zip {
+    if crate::sevenzip::install_dir().is_none()
+        || selected.is_empty()
+        || on_this_pc()
+        || in_zip
+        || on_remote()
+    {
         return;
     }
     let items: Vec<PathBuf> = selected.iter().map(|p| p.0.clone()).collect();
@@ -223,14 +232,16 @@ fn list() -> Option<HWND> {
 pub(super) fn context_menu(hwnd: HWND, lp: LPARAM) {
     let Some(list) = list() else { return };
     // Shift+right-click: straight to Windows' full menu, as in Explorer.
-    if lp.0 != -1 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+    let remote = on_remote();
+    if lp.0 != -1 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 && !remote {
         let at = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         return more_options(Some(at), false);
     }
     let has_selection = !selected_rows().is_empty();
     let files = !on_this_pc();
     // Only asks whether files are there; doesn't make the copying app render anything.
-    let can_paste = files && unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok();
+    let can_paste = files
+        && (remote_clip().is_some() || unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok());
     let changes = has_selection && files;
     let other_pane = super::panes::other_dir().is_some();
     let (mut x, mut y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
@@ -268,7 +279,8 @@ pub(super) fn context_menu(hwnd: HWND, lp: LPARAM) {
         let folder_selected = selected_paths().first().is_some_and(|p| p.1);
         add(CMD_OPEN_NEW_TAB, w!("Open in new &tab"), folder_selected);
         add(CMD_OPEN_OTHER_PANE, w!("Open in other pa&ne"), folder_selected);
-        let in_zip = current_dir().is_some_and(|d| d.ancestors().any(crate::shell::is_zip));
+        // Inside a .zip or on a server: no local file for local programs to open.
+        let in_zip = remote || current_dir().is_some_and(|d| d.ancestors().any(crate::shell::is_zip));
         if has_selection
             && files
             && !in_zip
@@ -302,9 +314,9 @@ pub(super) fn context_menu(hwnd: HWND, lp: LPARAM) {
         add(CMD_REDO, w!("Red&o\tCtrl+Y"), can_redo);
         line();
         add(CMD_COPY_PATH, w!("Copy &as path\tCtrl+Shift+C"), has_selection);
-        add(CMD_SHOW_IN_EXPLORER, w!("Show in &Explorer"), true);
-        add(CMD_MORE_OPTIONS, w!("&More options\tShift+right-click"), true);
-        add(CMD_PROPERTIES, w!("P&roperties\tAlt+Enter"), true);
+        add(CMD_SHOW_IN_EXPLORER, w!("Show in &Explorer"), !remote);
+        add(CMD_MORE_OPTIONS, w!("&More options\tShift+right-click"), !remote);
+        add(CMD_PROPERTIES, w!("P&roperties\tAlt+Enter"), !remote);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, hwnd, None).0;
         let _ = DestroyMenu(menu);
         if cmd > 0 {
@@ -345,6 +357,15 @@ fn copy_selection(cut: bool) {
     if paths.is_empty() {
         return;
     }
+    if paths.iter().any(|p| crate::sftp::is_remote(p)) {
+        let n = paths.len();
+        *REMOTE_CLIP.lock().unwrap_or_else(|e| e.into_inner()) = Some((paths, cut, clipboard_sequence()));
+        let verb = if cut { "cut" } else { "copied" };
+        return set_status(&format!(
+            "{n} item{} {verb}: paste into a folder in Kestrel",
+            if n == 1 { "" } else { "s" }
+        ));
+    }
     match clip::set_files(hwnd, &paths, cut) {
         Ok(()) => {
             let n = paths.len();
@@ -371,15 +392,16 @@ fn paste() {
         return;
     };
     // Reading the clipboard can wait on the app that copied: never on the UI thread.
+    let remote = remote_clip();
     let running = super::OpGuard::new();
     spawn("paste", move || {
         let _running = running;
         let dir = Some(dest.clone());
-        let ev = match crash::guard(clip::get_files).flatten() {
+        let ev = match remote.or_else(|| crash::guard(clip::get_files).flatten()) {
             None => Event::Message("Nothing to paste.".into()),
             Some((paths, cut)) => {
                 let op = if cut { Op::Move { paths, dest } } else { Op::Copy { paths, dest } };
-                let result = crash::guard(|| ops::run(&op, Mode::Interactive(hwnd)))
+                let result = crash::guard(|| run_op(&op, hwnd))
                     .unwrap_or_else(|| Err("Internal error while pasting.".into()));
                 Event::OpDone { view, dir, result, edit: false }
             }
@@ -390,9 +412,24 @@ fn paste() {
 
 fn delete_selected(permanent: bool) {
     let paths: Vec<PathBuf> = selected_paths().into_iter().map(|p| p.0).collect();
-    if !paths.is_empty() {
-        start_op(Op::Delete { paths, recycle: !permanent }, false);
+    if paths.is_empty() {
+        return;
     }
+    // A server has no Recycle Bin: deleting there is for good, so it always asks.
+    if paths.iter().any(|p| crate::sftp::is_remote(p)) {
+        let what = match paths.as_slice() {
+            [one] => one.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            many => format!("these {} items", many.len()),
+        };
+        let text = HSTRING::from(format!("Delete {what} from the server? This can't be undone."));
+        let owner = with_app(|a| a.hwnd);
+        let answer =
+            unsafe { MessageBoxW(owner, &text, w!("Kestrel"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) };
+        if answer != IDYES {
+            return;
+        }
+    }
+    start_op(Op::Delete { paths, recycle: !permanent }, false);
 }
 
 fn select_all() {
@@ -463,11 +500,38 @@ pub(super) fn start_op(op: Op, edit: bool) {
     let running = super::OpGuard::new();
     spawn("op", move || {
         let _running = running;
-        let result = crash::guard(|| ops::run(&op, Mode::Interactive(hwnd)))
+        let result = crash::guard(|| run_op(&op, hwnd))
             .unwrap_or_else(|| Err("Internal error during a file operation.".into()));
         events.send(Event::OpDone { view, dir, result, edit });
     });
 }
+
+/// Runs `op` on a worker: through Windows, or over SFTP when it touches a server.
+fn run_op(op: &Op, hwnd: isize) -> Result<Option<String>, String> {
+    if crate::sftp::involves(op) { crate::sftp::run_op(op) } else { ops::run(op, Mode::Interactive(hwnd)) }
+}
+
+/// Server items copied or cut in Kestrel, and the clipboard's sequence number then: they paste
+/// only while nothing else has been copied since. Other apps can't take server paths.
+static REMOTE_CLIP: std::sync::Mutex<Option<(Vec<PathBuf>, bool, u32)>> = std::sync::Mutex::new(None);
+
+fn clipboard_sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// The server items to paste, if they are what was copied last.
+fn remote_clip() -> Option<(Vec<PathBuf>, bool)> {
+    let clip = REMOTE_CLIP.lock().unwrap_or_else(|e| e.into_inner());
+    clip.as_ref().filter(|c| c.2 == clipboard_sequence()).map(|c| (c.0.clone(), c.1))
+}
+
+pub(super) fn on_remote() -> bool {
+    current_dir().is_some_and(|d| crate::sftp::is_remote(&d))
+}
+
+/// Commands that need a local file or folder.
+const LOCAL_ONLY: [usize; 6] =
+    [CMD_SHOW_IN_EXPLORER, CMD_MORE_OPTIONS, CMD_PROPERTIES, CMD_TERMINAL, CMD_EDITOR, CMD_7ZIP];
 
 pub(super) fn on_op_done(
     view: u64,

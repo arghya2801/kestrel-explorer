@@ -28,6 +28,9 @@ pub fn up_from(dir: &Path) -> Option<PathBuf> {
     if server_of(dir).is_some() || crate::places::is_this_pc(dir) {
         return None;
     }
+    if crate::sftp::is_remote(dir) {
+        return crate::sftp::parent(dir);
+    }
     if let Some(parent) = dir.parent() {
         return Some(parent.to_path_buf());
     }
@@ -86,6 +89,7 @@ pub fn list_location(dir: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Sna
     match server_of(dir) {
         Some(server) => list_shares(&server),
         None if crate::places::is_this_pc(dir) => crate::places::list_this_pc(),
+        None if crate::sftp::is_remote(dir) => crate::sftp::with_session(dir, |s| s.list(dir)),
         None if crate::shell::in_archive(dir) => crate::shell::list_archive(dir),
         None => crate::listing::list_dir_until(dir, cancelled),
     }

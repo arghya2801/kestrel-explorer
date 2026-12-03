@@ -11,6 +11,11 @@ use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWMAXIMIZED, ShowWin
 fn main() {
     // Started as the helper that shows Windows' full right-click menu?
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Started by ssh (SSH_ASKPASS) to answer a password or host key prompt for an SFTP server?
+    if std::env::var_os(kestrel::sftp::ASKPASS_ENV).is_some() {
+        let prompt = args.first().map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
+        std::process::exit(kestrel::sftp::askpass(&prompt));
+    }
     if args.first().is_some_and(|a| {
         [shellmenu::MENU_FLAG, shellmenu::LIST_FLAG, shellmenu::PROPERTIES_FLAG]
             .contains(&a.to_str().unwrap_or(""))
