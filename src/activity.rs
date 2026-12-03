@@ -26,11 +26,8 @@ impl Job {
         jobs.push_front((id, label, None));
         Self { id, done: false }
     }
-    pub fn finish(mut self, result: &Result<Option<String>, String>) {
-        self.status(match result {
-            Ok(_) => "Completed".into(),
-            Err(e) => format!("Stopped: {e}"),
-        });
+    pub fn finish(mut self, status: String) {
+        self.status(status);
         self.done = true;
     }
     fn status(&self, status: String) {

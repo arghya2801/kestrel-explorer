@@ -23,6 +23,22 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
 // Serialize disk writes without holding the state lock that window threads need.
 static WRITER: Mutex<()> = Mutex::new(());
 
+/// Whether this process owns the session: the first Kestrel running on a data folder does.
+/// One launched beside it opens only its own windows and leaves session.txt and settings.txt
+/// to the owner, so neither overwrites the other's windows. Settings applied in it still save.
+pub fn claim() -> bool {
+    use std::hash::{Hash, Hasher};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    crate::crash::data_dir().to_string_lossy().to_lowercase().hash(&mut hash);
+    let name = windows::core::HSTRING::from(format!(r"Local\Kestrel-session-{:016x}", hash.finish()));
+    // The handle stays open for the life of the process; the name goes away when it exits.
+    match unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, &name) } {
+        Ok(_) => (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS,
+        Err(_) => true,
+    }
+}
+
 pub fn begin() {
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Session { enabled: true, ..Default::default() };
 }
@@ -120,15 +136,7 @@ fn write_windows(s: &Session) -> std::io::Result<()> {
     if text == s.written {
         return Ok(());
     }
-    let path = crate::crash::data_dir().join("session.txt");
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let tmp = path.with_extension("tmp");
-    use std::io::Write;
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(tmp, path)?;
+    crate::settings::replace_file(&crate::crash::data_dir().join("session.txt"), text.as_bytes())?;
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).written = text;
     Ok(())
 }
@@ -136,6 +144,12 @@ fn write_windows(s: &Session) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_first_claim_owns_the_session() {
+        claim();
+        assert!(!claim(), "a second Kestrel on the same data folder leaves the session alone");
+    }
+
     #[test]
     fn periodic_saves_leave_the_ui_responsive_and_do_not_queue_more_writers() {
         use std::sync::mpsc;

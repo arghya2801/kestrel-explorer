@@ -30,15 +30,13 @@ pub struct Snapshot {
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
     names: Vec<u16>,
-    /// Free bytes on the folder's volume, looked up by the listing worker.
-    pub free: Option<u64>,
     /// This PC only: each entry's drive.
     pub drives: Vec<crate::places::DriveRow>,
 }
 
 impl Snapshot {
     pub fn new(dir: PathBuf) -> Self {
-        Snapshot { dir, entries: Vec::new(), names: Vec::new(), free: None, drives: Vec::new() }
+        Snapshot { dir, entries: Vec::new(), names: Vec::new(), drives: Vec::new() }
     }
     pub fn add(&mut self, name: &[u16], attrs: u32, size: u64, modified: u64) {
         self.entries.push(Entry {
@@ -63,6 +61,10 @@ impl Snapshot {
     }
     pub fn name_string(&self, i: usize) -> String {
         String::from_utf16_lossy(self.name(i))
+    }
+    /// The exact name, for building paths: unpaired surrogates survive.
+    pub fn name_os(&self, i: usize) -> std::ffi::OsString {
+        std::os::windows::ffi::OsStringExt::from_wide(self.name(i))
     }
     pub fn is_dir(&self, i: usize) -> bool {
         self.entries[i].attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0
@@ -130,6 +132,13 @@ impl Drop for FindHandle {
 }
 
 pub fn list_dir(dir: &Path) -> io::Result<Snapshot> {
+    list_dir_until(dir, &|| false)
+}
+
+/// `list_dir` that gives up with `Interrupted` once `cancelled` says so, checked every
+/// `BATCH` names, so a superseded listing of a big or slow folder stops early.
+pub fn list_dir_until(dir: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Snapshot> {
+    const BATCH: usize = 256;
     let dir = std::path::absolute(dir)?;
     let mut pattern = verbatim(&dir.join("*"));
     pattern.push(0);
@@ -156,6 +165,9 @@ pub fn list_dir(dir: &Path) -> io::Result<Snapshot> {
     };
     loop {
         push(&mut snap, &data);
+        if snap.entries.len().is_multiple_of(BATCH) && cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if let Err(e) = unsafe { FindNextFileW(handle.0, &mut data) } {
             if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
                 return Ok(snap);
@@ -267,6 +279,32 @@ mod tests {
         assert_eq!(s.entries[a].size, 3);
         assert!(!s.is_dir(a) && s.is_dir(sub));
         assert!(s.entries[a].modified > 0);
+    }
+
+    #[test]
+    fn names_that_look_alike_still_reach_their_own_file() {
+        use std::os::windows::ffi::OsStringExt;
+        let t = TempDir::new();
+        let lone = std::ffi::OsString::from_wide(&[0xD800, b'a' as u16]);
+        fs::write(t.0.join(&lone), "lone").unwrap();
+        fs::write(t.0.join("\u{FFFD}a"), "replacement").unwrap();
+
+        let s = list_dir(&t.0).unwrap();
+        assert_eq!(s.name_string(0), s.name_string(1));
+        let read = |i| fs::read_to_string(t.0.join(s.name_os(i))).unwrap();
+        let mut got = [read(0), read(1)];
+        got.sort();
+        assert_eq!(got, ["lone", "replacement"]);
+        assert!((0..2).any(|i| s.name_os(i) == lone));
+    }
+
+    #[test]
+    fn a_superseded_listing_stops() {
+        let t = TempDir::new();
+        fs::write(t.0.join("a.txt"), "").unwrap();
+        let err = list_dir_until(&t.0, &|| true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(list_dir_until(&t.0, &|| false).unwrap().len(), 1);
     }
 
     #[test]

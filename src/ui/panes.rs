@@ -43,7 +43,11 @@ pub(super) struct FolderView {
     pub drop_registered: bool,
     /// Calculated folder sizes by name, for the folder in `browser`; cleared on navigation.
     pub sizes: std::collections::HashMap<Vec<u16>, u64>,
+    /// Folders whose total is a lower bound, or unknown when missing from `sizes`.
+    pub sizes_unsure: std::collections::HashSet<Vec<u16>>,
     pub sizes_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// Which Calculate folder sizes run `sizes` comes from; results of earlier runs are dropped.
+    pub sizes_run: u64,
     pub groups: windows::core::ComObject<super::groups::Groups>,
     /// The Name column's width before splitting narrowed it, restored when unsplit.
     pub name_before_split: Option<i32>,
@@ -203,7 +207,9 @@ pub(super) unsafe fn create(
             drop_target: target,
             drop_registered,
             sizes: Default::default(),
+            sizes_unsure: Default::default(),
             sizes_cancel: Default::default(),
+            sizes_run: 0,
             groups: super::groups::attach(list),
             name_before_split: None,
         })
@@ -421,12 +427,29 @@ pub(super) fn compare() {
             SendMessageW(list, LVM_SETITEMSTATE, Some(WPARAM(row)), Some(LPARAM(&item as *const _ as isize)))
         };
     };
+    // One refresh of the toolbar and status at the end, not one per selected row.
+    let guard = |on: bool| {
+        with_app(|a| {
+            a.view.restoring_selection = on;
+            if let Some(o) = a.other.as_mut() {
+                o.restoring_selection = on;
+            }
+        })
+    };
+    guard(true);
     for (list, rows) in &picks {
+        let count = unsafe { SendMessageW(*list, LVM_GETITEMCOUNT, None, None) }.0 as usize;
         select(*list, usize::MAX, false);
-        for &row in rows {
-            select(*list, row, true);
+        if !rows.is_empty() && rows.len() == count {
+            select(*list, usize::MAX, true);
+        } else {
+            for &row in rows {
+                select(*list, row, true);
+            }
         }
     }
+    guard(false);
+    super::update_chrome();
     super::set_status(&format!(
         "Compare: {} files differ here, {} in the other pane",
         picks[0].1.len(),

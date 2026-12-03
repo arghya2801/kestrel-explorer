@@ -104,8 +104,8 @@ Items are ordered by priority inside each phase.
 - [x] CI on push to main and on PRs: the same fmt/clippy/unit-test/build steps
 - [x] Save the session on Windows sign-out/restart (`WM_QUERYENDSESSION`/`WM_ENDSESSION`)
 - [x] Checkpoint the session every 30 seconds, so a crash or kill keeps the tabs
-- [ ] Finish the manual checks: cold-cache startup, physical high-DPI/monitors, a connected phone
-      and MSI setup on the affected office machine. SMB and clipboard checks passed on 2026-11-02
+- [ ] Finish the manual checks: cold-cache startup, physical high-DPI/monitors and a connected phone.
+      SMB and clipboard checks passed on 2026-11-02; MSI setup on the office machine passed by 2026-11-26
 - [x] Tag a release through the job: v1.2.0, 2026-10-15
 
 ### 1.2: everyday-use gaps versus Explorer

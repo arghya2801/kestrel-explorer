@@ -63,12 +63,23 @@ pub fn decode_hdrop(b: &[u8]) -> Vec<PathBuf> {
                 if i == start {
                     break;
                 }
-                out.push(PathBuf::from(String::from_utf8_lossy(&body[start..i]).into_owned()));
+                out.push(ansi_path(&body[start..i]));
                 start = i + 1;
             }
         }
     }
     out
+}
+
+/// A name from an older app's non-Unicode file list, which is in the Windows ANSI code page.
+fn ansi_path(bytes: &[u8]) -> PathBuf {
+    use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+    let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+    let n = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, None) };
+    let mut wide = vec![0u16; n.max(0) as usize];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, flags, bytes, Some(&mut wide)) };
+    wide.truncate(n.max(0) as usize);
+    PathBuf::from(OsString::from_wide(&wide))
 }
 
 /// Open clipboard; closed on drop.
@@ -192,6 +203,35 @@ mod tests {
         let mut cut = encode_hdrop(&[PathBuf::from(r"C:\one"), PathBuf::from(r"C:\two")]);
         cut.truncate(cut.len() - 6); // second name loses its end and the list terminator
         assert_eq!(decode_hdrop(&cut), [PathBuf::from(r"C:\one")]);
+    }
+
+    #[test]
+    fn non_unicode_file_lists_use_the_ansi_code_page() {
+        use windows::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+        let name = r"C:\café.txt";
+        let wide: Vec<u16> = name.encode_utf16().collect();
+        let mut ansi = vec![0u8; 64];
+        let mut lossy = windows::core::BOOL(0);
+        let n = unsafe {
+            WideCharToMultiByte(
+                CP_ACP,
+                0,
+                &wide,
+                Some(&mut ansi),
+                windows::core::PCSTR::null(),
+                Some(&mut lossy),
+            )
+        };
+        if lossy.as_bool() {
+            return; // this machine's code page has no é
+        }
+        ansi.truncate(n as usize);
+        let mut list = Vec::new();
+        list.extend((HEADER as u32).to_le_bytes());
+        list.extend([0u8; 16]); // pt, fNC, fWide = 0
+        list.extend(&ansi);
+        list.extend([0, 0]);
+        assert_eq!(decode_hdrop(&list), [PathBuf::from(name)], "this machine's code page: {ansi:?}");
     }
 
     /// Uses the real clipboard, restoring any text that was on it.

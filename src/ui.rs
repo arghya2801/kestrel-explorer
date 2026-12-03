@@ -160,8 +160,14 @@ enum Event {
         generation: u64,
         result: io::Result<(Snapshot, Vec<u32>)>,
     },
+    /// Free space for a listing, sent after its rows.
+    FreeSpace {
+        generation: u64,
+        free: Option<u64>,
+    },
     Sorted {
         generation: u64,
+        revision: u64,
         sort: Sort,
         show_hidden: bool,
         filter: Vec<u16>,
@@ -213,9 +219,10 @@ enum Event {
     /// One folder's total from Calculate folder sizes.
     FolderSize {
         view: u64,
+        run: u64,
         dir: PathBuf,
         name: Vec<u16>,
-        bytes: u64,
+        total: search::Total,
         done: usize,
         of: usize,
     },
@@ -460,6 +467,7 @@ unsafe fn child(
 
 pub fn create_main_window(start: &Path, settings: &Settings) -> Result<HWND> {
     crate::prefs::init(settings.prefs);
+    crate::prefs::init_editor(&settings.editor);
     unsafe {
         let hinstance = GetModuleHandleW(None)?.into();
         let wc = WNDCLASSEXW {
@@ -1386,9 +1394,11 @@ fn fill(v: &mut panes::FolderView, item: &mut LVITEMW) {
             write(item, &wide(format::bytes(s.entries[i].size)))
         }
         Some(SortKey::Size) if !s.is_dir(i) => write(item, &wide(format::size(s.entries[i].size))),
-        Some(SortKey::Size) => match v.sizes.get(s.name(i)) {
-            Some(&bytes) => write(item, &wide(format::size(bytes))),
-            None => write(item, &[]),
+        Some(SortKey::Size) => match (v.sizes.get(s.name(i)), v.sizes_unsure.contains(s.name(i))) {
+            (Some(&bytes), false) => write(item, &wide(format::size(bytes))),
+            (Some(&bytes), true) => write(item, &wide(format!("{}+", format::size(bytes)))),
+            (None, true) => write(item, &wide("?".into())),
+            (None, false) => write(item, &[]),
         },
         Some(SortKey::Created) => write(item, &wide(format::time(s.entries[i].created))),
         Some(SortKey::Attributes) => write(item, &wide(format::attributes(s.entries[i].attrs))),
@@ -1437,6 +1447,7 @@ fn apply(ev: Event) {
                         with_view(id, |v| {
                             v.sizes_cancel.store(true, Ordering::SeqCst);
                             v.sizes.clear();
+                            v.sizes_unsure.clear();
                         });
                     }
                     if new_folder
@@ -1483,6 +1494,15 @@ fn apply(ev: Event) {
                 spawn_list(job);
             }
         }
+        Event::FreeSpace { generation, free } => {
+            let id = crate::tabs::tab_of_generation(generation);
+            if with_view(id, |v| v.browser.set_free(generation, free)) == Some(true)
+                && with_app(|a| a.view.id == id) == Some(true)
+            {
+                update_chrome();
+            }
+            start_queued_lists();
+        }
         Event::DirChanged(watch_id) => {
             let id = with_app(|a| {
                 a.views().find(|v| v.watcher.as_ref().is_some_and(|w| w.0 == watch_id)).map(|v| v.id)
@@ -1493,10 +1513,23 @@ fn apply(ev: Event) {
             }
         }
         Event::WatchReady { id, handle } => on_watch_ready(id, handle),
-        Event::FolderSize { view, dir, name, bytes, done, of } => {
+        Event::FolderSize { view, run, dir, name, total, done, of } => {
             let list = with_view(view, |v| {
-                (v.browser.dir() == Some(dir.as_path())).then(|| {
-                    v.sizes.insert(name, bytes);
+                (v.sizes_run == run && v.browser.dir() == Some(dir.as_path())).then(|| {
+                    match total {
+                        search::Total::Exact(bytes) => {
+                            v.sizes_unsure.remove(&name);
+                            v.sizes.insert(name, bytes);
+                        }
+                        search::Total::AtLeast(bytes) => {
+                            v.sizes_unsure.insert(name.clone());
+                            v.sizes.insert(name, bytes);
+                        }
+                        search::Total::Unreadable => {
+                            v.sizes.remove(&name);
+                            v.sizes_unsure.insert(name);
+                        }
+                    }
                     v.list
                 })
             });
@@ -1523,13 +1556,16 @@ fn apply(ev: Event) {
         }
         Event::OpDone { view, dir, result, edit } => commands::on_op_done(view, dir, result, edit),
         Event::Resync(id) => refresh_view(id, &selected_rows_for(id), false, focused_name(id).as_deref()),
-        Event::Sorted { generation, sort, show_hidden, filter, order } => {
+        Event::Sorted { generation, revision, sort, show_hidden, filter, order } => {
             let id = crate::tabs::tab_of_generation(generation);
+            if with_view(id, |v| v.browser.wants_order(revision)) != Some(true) {
+                return;
+            }
             let sel = selected_rows_for(id);
             let focus = focused_name(id);
-            if let Some(Applied::Shown { select, .. }) =
-                with_view(id, |v| v.browser.on_sorted(generation, sort, show_hidden, &filter, order, &sel))
-            {
+            if let Some(Applied::Shown { select, .. }) = with_view(id, |v| {
+                v.browser.on_sorted(generation, revision, sort, show_hidden, &filter, order, &sel)
+            }) {
                 refresh_view(id, &select, false, focus.as_deref());
             }
         }
@@ -1654,13 +1690,14 @@ fn spawn_list(job: ListJob) {
                             events.send(Event::SearchProgress { generation, found });
                         }
                     };
-                    search::search(&dir, q, show_hidden, &|| cancel.load(Ordering::SeqCst), &mut progress)
+                    let shown = (show_hidden, crate::prefs::get().show_system);
+                    search::search(&dir, q, shown, &|| cancel.load(Ordering::SeqCst), &mut progress)
                 }
-                None => crate::network::list_location(&dir).map(|mut s| {
-                    s.free = crate::listing::free_space(&dir);
-                    s
-                }),
+                None => crate::network::list_location(&dir, &|| cancel.load(Ordering::SeqCst)),
             };
+            if cancel.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             snap.map(|s| {
                 let mut order = filter_order(&s, &sorted_order(&s, sort, show_hidden, &sizes), &filter);
                 if grouped {
@@ -1670,8 +1707,17 @@ fn spawn_list(job: ListJob) {
             })
         })
         .unwrap_or_else(|| Err(io::Error::other("internal error while listing")));
-        drop(_done);
-        events.send(Event::Listed { generation, result });
+        // Rows first: the free-space lookup can block on a slow share. It keeps the slot, which
+        // is free again before the last event goes out, so queued listings can start.
+        if result.is_ok() && query.is_none() && !cancel.load(Ordering::SeqCst) {
+            events.send(Event::Listed { generation, result });
+            let free = crash::guard(|| crate::listing::free_space(&dir)).flatten();
+            drop(_done);
+            events.send(Event::FreeSpace { generation, free });
+        } else {
+            drop(_done);
+            events.send(Event::Listed { generation, result });
+        }
     });
     if worker.is_none() {
         with_app(|a| a.live_listers.fetch_sub(1, Ordering::SeqCst));
@@ -1812,6 +1858,8 @@ fn current_settings(hwnd: HWND) -> Option<Settings> {
             tabs_collapsed: a.tabs_collapsed,
             recent: a.recent.clone(),
             grouped: a.grouped.clone(),
+            prefs: crate::prefs::get(),
+            editor: crate::prefs::editor(),
             ..Default::default()
         };
         (a.view.list, s)
@@ -2056,7 +2104,7 @@ fn refresh_devices() {
 
 /// View > Calculate folder sizes: totals for every folder shown, one at a time on a worker.
 fn calculate_folder_sizes() {
-    let Some((view, dir, names, events, cancel)) = with_app(|a| {
+    let Some((view, run, dir, names, events, cancel)) = with_app(|a| {
         let v = &mut a.view;
         let s = v.browser.snapshot().filter(|s| !crate::places::is_this_pc(&s.dir))?;
         let names: Vec<Vec<u16>> = v
@@ -2069,7 +2117,8 @@ fn calculate_folder_sizes() {
             .collect();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         std::mem::replace(&mut v.sizes_cancel, cancel.clone()).store(true, Ordering::SeqCst);
-        Some((v.id, s.dir.clone(), names, a.events.clone(), cancel))
+        v.sizes_run += 1;
+        Some((v.id, v.sizes_run, s.dir.clone(), names, a.events.clone(), cancel))
     })
     .flatten() else {
         return;
@@ -2080,9 +2129,9 @@ fn calculate_folder_sizes() {
     let of = names.len();
     spawn("folder sizes", move || {
         for (done, name) in names.into_iter().enumerate() {
-            let path = dir.join(String::from_utf16_lossy(&name));
-            let Some(bytes) = search::folder_size(&path, &|| cancel.load(Ordering::SeqCst)) else { return };
-            events.send(Event::FolderSize { view, dir: dir.clone(), name, bytes, done: done + 1, of });
+            let path = dir.join(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&name));
+            let Some(total) = search::folder_size(&path, &|| cancel.load(Ordering::SeqCst)) else { return };
+            events.send(Event::FolderSize { view, run, dir: dir.clone(), name, total, done: done + 1, of });
         }
     });
 }
@@ -2122,6 +2171,7 @@ fn spawn_sort(job: SortJob) {
         if let Some(order) = order {
             events.send(Event::Sorted {
                 generation: job.generation,
+                revision: job.revision,
                 sort: job.sort,
                 show_hidden: job.show_hidden,
                 filter: job.filter,
@@ -2922,6 +2972,7 @@ fn apply_prefs(hwnd: HWND) {
 
 fn apply_settings(hwnd: HWND, settings: Settings) {
     crate::prefs::set(settings.prefs);
+    crate::prefs::set_editor(&settings.editor);
     apply_prefs(hwnd);
     if with_app(|a| a.vertical_tabs) != Some(settings.vertical_tabs) {
         tabbar::set_vertical(settings.vertical_tabs);

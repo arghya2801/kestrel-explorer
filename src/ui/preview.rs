@@ -161,6 +161,11 @@ pub(super) fn toggle(main: HWND) {
     if show {
         selection_changed(main);
     } else {
+        // A pending preview neither starts nor lands once the pane is gone.
+        unsafe {
+            let _ = KillTimer(Some(main), TIMER);
+        }
+        with_app(|a| a.preview.token += 1);
         send(Cmd::Clear);
     }
 }
@@ -197,8 +202,9 @@ pub(super) fn on_timer(main: HWND, id: usize) -> bool {
     unsafe {
         let _ = KillTimer(Some(main), TIMER);
     }
-    let path = super::focused_path();
-    show(path);
+    if is_visible() {
+        show(super::focused_path());
+    }
     true
 }
 

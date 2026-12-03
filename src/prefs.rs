@@ -247,6 +247,24 @@ pub fn set(prefs: Prefs) {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(prefs);
 }
 
+static EDITOR: RwLock<Option<String>> = RwLock::new(None);
+
+/// The program "Open in" runs; empty means Notepad++ when it's installed.
+pub fn editor() -> String {
+    EDITOR.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+pub fn init_editor(path: &str) {
+    let mut current = EDITOR.write().unwrap_or_else(|e| e.into_inner());
+    if current.is_none() {
+        *current = Some(path.to_string());
+    }
+}
+
+pub fn set_editor(path: &str) {
+    *EDITOR.write().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

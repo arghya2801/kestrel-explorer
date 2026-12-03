@@ -2,8 +2,9 @@
 //! generation number; results for an older generation are dropped. History
 //! only changes when a navigation succeeds.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -73,11 +74,14 @@ struct Pending {
     sort: Sort,
     show_hidden: bool,
     filter: Vec<u16>,
+    revision: u64,
 }
 
 /// Work for a sort thread: re-order `snapshot` (shown as `generation`).
 pub struct SortJob {
     pub generation: u64,
+    /// Only the latest requested order is applied.
+    pub revision: u64,
     pub snapshot: Arc<Snapshot>,
     pub sort: Sort,
     pub show_hidden: bool,
@@ -116,6 +120,11 @@ pub struct Browser {
     /// Display order: indices into `current`, matching `order_spec`.
     pub order: Vec<u32>,
     order_spec: (Sort, bool, Vec<u16>),
+    /// Counts order requests: anything that changes the order (sort, filter, grouping,
+    /// folder sizes, preferences) asks for one, and older results are dropped.
+    order_revision: Cell<u64>,
+    /// The request `order` answers.
+    shown_revision: u64,
     pub sort: Sort,
     /// Per-folder sorts, shared with the window's other views.
     pub sorts: Rc<RefCell<FolderSorts>>,
@@ -132,6 +141,8 @@ pub struct Browser {
     dirty: bool,
     /// Name to select once it appears in this folder (a new or renamed item).
     select_next: Option<Vec<u16>>,
+    /// Free bytes on the shown folder's volume. Arrives after the rows: it can be slow on a share.
+    free: Option<u64>,
 }
 
 impl Default for Browser {
@@ -143,6 +154,8 @@ impl Default for Browser {
             current: None,
             order: Vec::new(),
             order_spec: (sort, false, Vec::new()),
+            order_revision: Cell::new(0),
+            shown_revision: 0,
             filter: Vec::new(),
             shown_query: None,
             sort,
@@ -154,6 +167,7 @@ impl Default for Browser {
             forward: Vec::new(),
             dirty: false,
             select_next: None,
+            free: None,
         }
     }
 }
@@ -186,7 +200,9 @@ impl Browser {
             show_hidden: self.show_hidden,
             filter: filter.clone(),
         };
-        self.loading = Some(Pending { at, nav, sort: self.sort, show_hidden: self.show_hidden, filter });
+        let revision = self.order_revision.get();
+        self.loading =
+            Some(Pending { at, nav, sort: self.sort, show_hidden: self.show_hidden, filter, revision });
         job
     }
 
@@ -238,6 +254,18 @@ impl Browser {
 
     pub fn forward(&mut self) -> Option<ListJob> {
         self.history(1)
+    }
+
+    /// Back and Forward folders for the session, nearest last. Searches are left out.
+    pub fn saved_history(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let dirs = |v: &[Location]| v.iter().filter(|l| l.query.is_none()).map(|l| l.dir.clone()).collect();
+        (dirs(&self.back), dirs(&self.forward))
+    }
+
+    pub fn restore_history(&mut self, back: &[PathBuf], forward: &[PathBuf]) {
+        let at = |d: &PathBuf| Location { dir: d.clone(), query: None };
+        self.back = back.iter().map(at).collect();
+        self.forward = forward.iter().map(at).collect();
     }
 
     fn history_offset(&self) -> isize {
@@ -344,7 +372,8 @@ impl Browser {
         if generation != self.generation {
             return Applied::Stale;
         }
-        let Some(Pending { at, nav, sort, show_hidden: hidden, filter }) = self.loading.take() else {
+        let Some(Pending { at, nav, sort, show_hidden: hidden, filter, revision }) = self.loading.take()
+        else {
             return Applied::Stale;
         };
         let (snap, order) = match result {
@@ -369,7 +398,7 @@ impl Browser {
             Some(o) if same_place => self.entries_at(selected).map(|i| o.name(i as usize).to_vec()).collect(),
             // Coming out of a folder (Up, or Back to its parent): select the folder we left.
             Some(o) if o.dir.parent() == Some(snap.dir.as_path()) && self.shown_query.is_none() => {
-                o.dir.file_name().map(|n| n.to_string_lossy().encode_utf16().collect()).into_iter().collect()
+                o.dir.file_name().map(|n| n.encode_wide().collect()).into_iter().collect()
             }
             _ => Vec::new(),
         };
@@ -403,9 +432,13 @@ impl Browser {
                 Nav::Refresh | Nav::Changed => {}
             }
         }
+        if !same_dir {
+            self.free = None;
+        }
         self.current = Some(Arc::new(snap));
         self.order = order;
         self.order_spec = (sort, hidden, filter);
+        self.shown_revision = revision;
         self.shown_generation = generation;
         let mut select = self.rows_named(&keep);
         if let Some(row) = self.select_next.as_deref().and_then(|n| self.row_named(n)) {
@@ -432,16 +465,20 @@ impl Browser {
     /// A job to run if the shown order doesn't match the wanted sort and filter.
     pub fn sort_job(&self) -> Option<SortJob> {
         let wanted = (self.sort, self.show_hidden, self.filter.clone());
-        if self.order_spec == wanted {
+        if self.order_spec == wanted && self.shown_revision == self.order_revision.get() {
             return None;
         }
         self.resort_job()
     }
 
     /// A job to re-order the shown entries with the current sort, even if it hasn't changed.
+    /// Supersedes every earlier job.
     pub fn resort_job(&self) -> Option<SortJob> {
+        let revision = self.order_revision.get() + 1;
+        self.order_revision.set(revision);
         Some(SortJob {
             generation: self.shown_generation,
+            revision,
             snapshot: self.current.clone()?,
             sort: self.sort,
             show_hidden: self.show_hidden,
@@ -449,9 +486,25 @@ impl Browser {
         })
     }
 
+    /// Free space looked up for the listing `generation`; ignored once another is shown.
+    pub fn set_free(&mut self, generation: u64, free: Option<u64>) -> bool {
+        let current = generation == self.shown_generation;
+        if current {
+            self.free = free;
+        }
+        current
+    }
+
+    /// Whether a sort result for `revision` would still be wanted.
+    pub fn wants_order(&self, revision: u64) -> bool {
+        revision == self.order_revision.get()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn on_sorted(
         &mut self,
         generation: u64,
+        revision: u64,
         sort: Sort,
         show_hidden: bool,
         filter: &[u16],
@@ -459,12 +512,16 @@ impl Browser {
         selected: &[usize],
     ) -> Applied {
         let wanted = (self.sort, self.show_hidden, self.filter.as_slice());
-        if generation != self.shown_generation || (sort, show_hidden, filter) != wanted {
+        if generation != self.shown_generation
+            || !self.wants_order(revision)
+            || (sort, show_hidden, filter) != wanted
+        {
             return Applied::Stale;
         }
         let keep: Vec<u32> = self.entries_at(selected).collect();
         self.order = order;
         self.order_spec = (sort, show_hidden, filter.to_vec());
+        self.shown_revision = revision;
         let mut row_of = vec![usize::MAX; self.snapshot().map_or(0, Snapshot::len)];
         for (row, &e) in self.order.iter().enumerate() {
             row_of[e as usize] = row;
@@ -532,7 +589,7 @@ impl Browser {
         let i = *self.order.get(row)? as usize;
         let path = match s.drives.get(i) {
             Some(drive) => drive.root.clone(),
-            None => s.dir.join(s.name_string(i)),
+            None => s.dir.join(s.name_os(i)),
         };
         Some((path, s.is_dir(i)))
     }
@@ -555,7 +612,7 @@ impl Browser {
                 text += &format!(", {}", crate::format::bytes(bytes));
             }
         }
-        if let Some(free) = s.free {
+        if let Some(free) = self.free {
             text += &format!("    {} free", crate::format::bytes(free));
         }
         text
@@ -746,6 +803,25 @@ mod tests {
     }
 
     #[test]
+    fn saved_history_comes_back_in_a_new_browser() {
+        let mut b = Browser::default();
+        for dir in [r"C:\a", r"C:\b", r"C:\c"] {
+            visit(&mut b, dir, &[]);
+        }
+        b.back().map(|j| b.on_listed(j.generation, listed(r"C:\b", &[]), &[]));
+        let (back, forward) = b.saved_history();
+        assert_eq!((back.len(), forward.len()), (1, 1));
+
+        let mut restored = Browser::default();
+        let job = restored.go(r"C:\b".into());
+        restored.restore_history(&back, &forward);
+        restored.on_listed(job.generation, listed(r"C:\b", &[]), &[]);
+        assert_eq!(restored.saved_history(), (back, forward));
+        assert!(restored.can_forward());
+        assert_eq!(restored.back().unwrap().dir, Path::new(r"C:\a"));
+    }
+
+    #[test]
     fn repeated_history_navigation_keeps_every_intermediate_entry() {
         let mut b = Browser::default();
         for dir in [r"C:\a", r"C:\b", r"C:\c", r"C:\d"] {
@@ -852,10 +928,39 @@ mod tests {
         let req = b.set_sort(by_size).unwrap();
         assert_eq!(req.generation, g);
         let by_date = Sort { key: SortKey::Modified, descending: false };
-        assert_eq!(b.on_sorted(g, by_date, false, &[], vec![1, 0], &[]), Applied::Stale);
-        assert_eq!(b.on_sorted(g + 1, by_size, false, &[], vec![1, 0], &[]), Applied::Stale);
-        assert_eq!(b.on_sorted(g, by_size, false, &[], vec![1, 0], &[0]), shown(&[1], false));
+        let r = req.revision;
+        assert_eq!(b.on_sorted(g, r, by_date, false, &[], vec![1, 0], &[]), Applied::Stale);
+        assert_eq!(b.on_sorted(g + 1, r, by_size, false, &[], vec![1, 0], &[]), Applied::Stale);
+        assert_eq!(b.on_sorted(g, r, by_size, false, &[], vec![1, 0], &[0]), shown(&[1], false));
         assert_eq!(b.order, [1, 0]);
+    }
+
+    #[test]
+    fn an_older_order_with_the_same_settings_cannot_replace_a_newer_one() {
+        let mut b = Browser::default();
+        visit(&mut b, r"C:\a", &["x", "y"]);
+        // E.g. a sort, then grouping switched on: same sort, hidden flag and filter.
+        let older = b.resort_job().unwrap();
+        let newer = b.resort_job().unwrap();
+        let g = b.shown_generation;
+        let apply = |b: &mut Browser, job: &SortJob, order| {
+            b.on_sorted(g, job.revision, job.sort, job.show_hidden, &job.filter, order, &[])
+        };
+        assert!(matches!(apply(&mut b, &newer, vec![1, 0]), Applied::Shown { .. }));
+        assert_eq!(apply(&mut b, &older, vec![0, 1]), Applied::Stale, "released late");
+        assert_eq!(b.order, [1, 0]);
+        assert!(b.sort_job().is_none());
+    }
+
+    #[test]
+    fn a_listing_started_before_an_order_change_is_resorted() {
+        let mut b = Browser::default();
+        visit(&mut b, r"C:\a", &["x"]);
+        let refresh = b.refresh().unwrap();
+        b.resort_job(); // grouping changed while the refresh runs
+        b.on_listed(refresh.generation, listed(r"C:\a", &["x", "y"]), &[]);
+        let resort = b.sort_job().expect("the listing's order predates the change");
+        assert!(b.wants_order(resort.revision));
     }
 
     #[test]
@@ -867,7 +972,7 @@ mod tests {
         b.on_listed(job.generation, listed(r"C:\a", &["x"]), &[]); // listed with the old sort
         let resort = b.sort_job().expect("resort needed");
         assert_eq!((resort.generation, resort.sort), (job.generation, by_size));
-        b.on_sorted(job.generation, by_size, false, &[], vec![0], &[]);
+        b.on_sorted(job.generation, resort.revision, by_size, false, &[], vec![0], &[]);
         assert!(b.sort_job().is_none());
     }
 
@@ -895,9 +1000,12 @@ mod tests {
         visit(&mut b, r"C:\a", &["x"]);
         let job = b.toggle_hidden().unwrap();
         assert!(job.show_hidden);
-        assert_eq!(b.on_sorted(job.generation, job.sort, false, &[], vec![], &[]), Applied::Stale);
+        assert_eq!(
+            b.on_sorted(job.generation, job.revision, job.sort, false, &[], vec![], &[]),
+            Applied::Stale
+        );
         assert!(matches!(
-            b.on_sorted(job.generation, job.sort, true, &[], vec![0], &[]),
+            b.on_sorted(job.generation, job.revision, job.sort, true, &[], vec![0], &[]),
             Applied::Shown { .. }
         ));
         assert!(b.sort_job().is_none());
@@ -929,8 +1037,10 @@ mod tests {
         let mut s = Snapshot::new(r"C:".into());
         s.add(&w("dir"), windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0, 0, 0);
         s.add(&w("f"), 0, 2048, 0);
-        s.free = Some(1024);
         b.on_listed(job.generation, Ok((s, vec![0, 1])), &[]);
+        assert_eq!(b.status_line(&[]), "2 items", "rows first; free space follows");
+        assert!(!b.set_free(job.generation + 1, Some(1)), "another listing's answer");
+        assert!(b.set_free(job.generation, Some(1024)));
         assert_eq!(b.status_line(&[]), format!("2 items    {} free", crate::format::bytes(1024)));
         assert_eq!(
             b.status_line(&[0]),
@@ -1021,11 +1131,19 @@ mod tests {
         let job = b.set_filter("AP").expect("refilter");
         assert_eq!(job.filter, w("ap"));
         assert_eq!(
-            b.on_sorted(job.generation, job.sort, job.show_hidden, &[], vec![], &[]),
+            b.on_sorted(job.generation, job.revision, job.sort, job.show_hidden, &[], vec![], &[]),
             Applied::Stale,
             "old filter"
         );
-        let r = b.on_sorted(job.generation, job.sort, job.show_hidden, &job.filter, vec![0, 2], &[]);
+        let r = b.on_sorted(
+            job.generation,
+            job.revision,
+            job.sort,
+            job.show_hidden,
+            &job.filter,
+            vec![0, 2],
+            &[],
+        );
         assert_eq!(r, shown(&[], false));
         assert_eq!(b.status(), "2 of 3 items");
         // A refresh keeps the filter; going elsewhere drops it.

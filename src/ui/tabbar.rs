@@ -1118,15 +1118,29 @@ fn saved_tab(index: usize) -> Option<crate::settings::SavedTab> {
             Some(w) => (&w.view, w.other.as_ref(), w.split, w.right_active, w.ratio),
             None => (&a.view, a.other.as_ref(), a.split_view, a.right_active, a.pane_ratio),
         };
+        let (back, forward) = view.browser.saved_history();
         Some(crate::settings::SavedTab {
             folder: view.browser.requested_location().map(|l| l.dir).unwrap_or_default(),
             other: other.and_then(|v| v.browser.requested_location().map(|l| l.dir)),
             split,
             right_active,
             ratio,
+            back,
+            forward,
         })
     })
     .flatten()
+}
+
+/// Gives the active tab `tab`'s Back and Forward, unless it already has its own (a phone
+/// opens in the current tab rather than a new one).
+fn restore_history(tab: &crate::settings::SavedTab) {
+    with_app(|a| {
+        let b = &mut a.view.browser;
+        if !b.can_back() && !b.can_forward() {
+            b.restore_history(&tab.back, &tab.forward);
+        }
+    });
 }
 
 /// Gives the active tab `tab`'s second pane and split. Its first folder is already open.
@@ -1152,6 +1166,7 @@ fn open_saved(tab: &crate::settings::SavedTab) {
         return;
     }
     new_tab(Some(tab.folder.clone()));
+    restore_history(tab);
     apply_split(tab);
     if let Some(hwnd) = with_app(|a| a.hwnd) {
         super::layout(hwnd);
@@ -1507,6 +1522,7 @@ pub(super) fn restore(settings: &Settings) {
         } else {
             super::go(tab.folder.clone());
         }
+        restore_history(tab);
         apply_split(tab);
     }
     switch_to(settings.active_tab.min(settings.tabs.len().saturating_sub(1)));

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, S_OK};
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::{
@@ -126,26 +126,82 @@ const NO_SINK: Option<&IFileOperationProgressSink> = None;
 /// Runs `op` to completion and records it for Undo. Returns the name of the item to
 /// select afterwards (new or renamed), or `None`. Cancelled by the user counts as success.
 pub fn run(op: &Op, mode: Mode) -> Result<Option<String>, String> {
-    run_recorded(op, mode, true)
+    run_recorded(&spelled_out(op), mode, true).0
 }
 
-/// `fresh`: a new operation, which ends what Redo could repeat.
-fn run_recorded(op: &Op, mode: Mode, fresh: bool) -> Result<Option<String>, String> {
+/// `path` without 8.3 short names, as the shell reports finished items; unchanged if it doesn't exist.
+fn long(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe {
+        windows::Win32::Storage::FileSystem::GetLongPathNameW(
+            &HSTRING::from(path.as_os_str()),
+            Some(&mut buf),
+        )
+    };
+    match n as usize {
+        0 => path.to_path_buf(),
+        n if n >= buf.len() => path.to_path_buf(),
+        n => std::ffi::OsString::from_wide(&buf[..n]).into(),
+    }
+}
+
+/// `op` with its sources spelled out by `long`, so finished items match them.
+fn spelled_out(op: &Op) -> Op {
+    let all = |paths: &[PathBuf]| paths.iter().map(|p| long(p)).collect();
+    match op {
+        Op::Delete { paths, recycle } => Op::Delete { paths: all(paths), recycle: *recycle },
+        Op::Copy { paths, dest } => Op::Copy { paths: all(paths), dest: dest.clone() },
+        Op::Move { paths, dest } => Op::Move { paths: all(paths), dest: dest.clone() },
+        Op::Rename { path, name } => Op::Rename { path: long(path), name: name.clone() },
+        Op::RenameMany { items } => {
+            Op::RenameMany { items: items.iter().map(|(p, n)| (long(p), n.clone())).collect() }
+        }
+        Op::NewFolder { .. } | Op::Restore { .. } => op.clone(),
+    }
+}
+
+/// How an operation ended. Items finished before a cancel or failure stay done.
+#[derive(Debug, Clone, PartialEq)]
+enum Ended {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+impl Ended {
+    fn status(&self) -> String {
+        match self {
+            Ended::Completed => "Completed".into(),
+            Ended::Cancelled => "Cancelled".into(),
+            Ended::Failed(e) => format!("Stopped: {e}"),
+        }
+    }
+    fn result(self, select: Option<String>) -> Result<Option<String>, String> {
+        match self {
+            Ended::Completed => Ok(select),
+            Ended::Cancelled => Ok(None),
+            Ended::Failed(e) => Err(e),
+        }
+    }
+}
+
+/// `fresh`: a new operation, which ends what Redo could repeat. Also returns what finished.
+fn run_recorded(op: &Op, mode: Mode, fresh: bool) -> (Result<Option<String>, String>, Vec<Done>) {
     let job = crate::activity::Job::start(label(op));
-    let result = run_inner(op, mode);
-    job.finish(&result.as_ref().map(|r| r.0.clone()).map_err(Clone::clone));
-    let (select, undo) = result?;
+    let (select, done, ended) = run_inner(op, mode).unwrap_or_else(|e| (None, Vec::new(), Ended::Failed(e)));
+    job.finish(ended.status());
     let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(undo) = undo {
+    if let Some(entry) = undo_of(op, &done) {
         if history.undo.len() == MAX_UNDO {
             history.undo.remove(0);
         }
-        history.undo.push((undo, op.clone()));
+        history.undo.push(entry);
     }
-    if fresh {
+    if fresh && !done.is_empty() {
         history.redo.clear();
     }
-    Ok(select)
+    (ended.result(select), done)
 }
 
 /// The operation as the File operations window lists it.
@@ -180,43 +236,49 @@ pub fn can_undo_redo() -> (bool, bool) {
     (!h.undo.is_empty(), !h.redo.is_empty())
 }
 
-/// Reverses the latest operation. `None`: nothing to undo.
+/// Reverses the latest operation. `None`: nothing to undo. Items it put back move to Redo;
+/// the rest stay on Undo.
 pub fn undo(mode: Mode) -> Option<Result<Option<String>, String>> {
     let (undo, original) = HISTORY.lock().unwrap_or_else(|e| e.into_inner()).undo.pop()?;
     let job = crate::activity::Job::start(format!("Undo {}", label(&original)));
-    let result = run_inner(&undo, mode).map(|r| r.0);
-    job.finish(&result);
+    let (_, done, ended) = run_inner(&undo, mode).unwrap_or_else(|e| (None, Vec::new(), Ended::Failed(e)));
+    job.finish(ended.status());
+    let reversed = completed(&undo, &done);
     let mut h = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-    match &result {
-        Ok(_) => h.redo.push(original),
-        Err(_) => h.undo.push((undo, original)),
+    if reversed.iter().any(|&r| r) {
+        h.redo.push(pick(&original, |k| reversed[k]));
     }
-    Some(result)
+    if !reversed.iter().all(|&r| r) {
+        h.undo.push((pick(&undo, |k| !reversed[k]), pick(&original, |k| !reversed[k])));
+    }
+    Some(ended.result(None))
 }
 
-/// Repeats the latest undone operation. `None`: nothing to redo.
+/// Repeats the latest undone operation. `None`: nothing to redo. Items it didn't get to stay on Redo.
 pub fn redo(mode: Mode) -> Option<Result<Option<String>, String>> {
     let op = HISTORY.lock().unwrap_or_else(|e| e.into_inner()).redo.pop()?;
-    let result = run_recorded(&op, mode, false);
-    if result.is_err() {
-        HISTORY.lock().unwrap_or_else(|e| e.into_inner()).redo.push(op);
+    let (result, done) = run_recorded(&op, mode, false);
+    let finished = completed(&op, &done);
+    if !finished.iter().all(|&f| f) {
+        HISTORY.lock().unwrap_or_else(|e| e.into_inner()).redo.push(pick(&op, |k| !finished[k]));
     }
     Some(result)
 }
 
 /// What each item became, collected while Windows works, so Undo knows the real names.
 #[implement(IFileOperationProgressSink)]
-struct Sink(std::sync::Arc<Mutex<Vec<Made>>>);
+struct Sink(std::sync::Arc<Mutex<Vec<Done>>>);
 
-/// An item's source path (none for a new item) and what it became, as a parsing name.
-type Made = (Option<PathBuf>, String);
+/// A finished item: its source path (none for a new item) and what it became, as a
+/// parsing name (none once permanently deleted).
+type Done = (Option<PathBuf>, Option<String>);
 
 impl Sink {
     fn record(&self, from: Ref<IShellItem>, hr: HRESULT, made: Ref<IShellItem>) {
-        if let (true, Some(made)) = (hr.is_ok(), made.as_ref())
-            && let Some(to) = name_of(made, SIGDN_DESKTOPABSOLUTEPARSING)
-        {
+        // Skipped items report other success codes and make nothing.
+        if hr.is_ok() && (hr == S_OK || made.is_some()) {
             let from = from.as_ref().and_then(|f| name_of(f, SIGDN_FILESYSPATH)).map(PathBuf::from);
+            let to = made.as_ref().and_then(|m| name_of(m, SIGDN_DESKTOPABSOLUTEPARSING));
             self.0.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
         }
     }
@@ -321,24 +383,91 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     }
 }
 
-/// The operation that reverses `op`, given what it produced.
-fn undo_of(op: &Op, made: Vec<Made>) -> Option<Op> {
+fn same(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    let fold = |p: &Path| crate::sort::fold(&p.as_os_str().encode_wide().collect::<Vec<_>>());
+    fold(a) == fold(b)
+}
+
+/// The paths an operation works on, one per item.
+fn sources(op: &Op) -> Vec<&Path> {
     match op {
-        _ if made.is_empty() => None,
+        Op::Delete { paths, .. } | Op::Copy { paths, .. } | Op::Move { paths, .. } => {
+            paths.iter().map(PathBuf::as_path).collect()
+        }
+        Op::Rename { path, .. } => vec![path],
+        Op::RenameMany { items } => items.iter().map(|(p, _)| p.as_path()).collect(),
+        Op::NewFolder { dir } => vec![dir],
+        Op::Restore { items } => items.iter().map(|(_, original)| original.as_path()).collect(),
+    }
+}
+
+/// Which of `op`'s items finished, by position.
+fn completed(op: &Op, done: &[Done]) -> Vec<bool> {
+    match op {
+        Op::NewFolder { .. } => vec![!done.is_empty()],
+        // A put-back item is known by where it landed; Recycle Bin items have no file path.
+        Op::Restore { .. } => sources(op)
+            .into_iter()
+            .map(|p| done.iter().any(|d| d.1.as_deref().is_some_and(|to| same(Path::new(to), p))))
+            .collect(),
+        _ => sources(op)
+            .into_iter()
+            .map(|p| done.iter().any(|d| d.0.as_deref().is_some_and(|f| same(f, p))))
+            .collect(),
+    }
+}
+
+/// `op` with only the items at the positions `keep` accepts.
+fn pick(op: &Op, keep: impl Fn(usize) -> bool) -> Op {
+    fn kept<T: Clone>(items: &[T], keep: &impl Fn(usize) -> bool) -> Vec<T> {
+        items.iter().enumerate().filter(|(k, _)| keep(*k)).map(|(_, i)| i.clone()).collect()
+    }
+    match op {
+        Op::Delete { paths, recycle } => Op::Delete { paths: kept(paths, &keep), recycle: *recycle },
+        Op::Copy { paths, dest } => Op::Copy { paths: kept(paths, &keep), dest: dest.clone() },
+        Op::Move { paths, dest } => Op::Move { paths: kept(paths, &keep), dest: dest.clone() },
+        Op::RenameMany { items } => Op::RenameMany { items: kept(items, &keep) },
+        Op::Restore { items } => Op::Restore { items: kept(items, &keep) },
+        Op::Rename { .. } | Op::NewFolder { .. } => op.clone(),
+    }
+}
+
+/// The operation that reverses the finished part of `op`, paired item by item with that part.
+fn undo_of(op: &Op, done: &[Done]) -> Option<(Op, Op)> {
+    match op {
         Op::Delete { recycle: false, .. } | Op::Restore { .. } => None,
-        // Undoing a copy recycles the copies, as Explorer does.
-        Op::Copy { .. } | Op::NewFolder { .. } => Some(Op::Delete {
-            paths: made.into_iter().map(|(_, to)| PathBuf::from(to)).collect(),
-            recycle: true,
-        }),
-        Op::Rename { .. } | Op::RenameMany { .. } | Op::Move { .. } | Op::Delete { .. } => {
-            Some(Op::Restore { items: made.into_iter().filter_map(|(from, to)| Some((to, from?))).collect() })
+        Op::NewFolder { .. } => {
+            let made = done.iter().find_map(|d| d.1.clone())?;
+            Some((Op::Delete { paths: vec![made.into()], recycle: true }, op.clone()))
+        }
+        _ => {
+            let pairs: Vec<(usize, PathBuf, String)> = sources(op)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(k, p)| {
+                    let to = done.iter().find(|d| d.0.as_deref().is_some_and(|f| same(f, p)))?.1.clone()?;
+                    Some((k, p.to_path_buf(), to))
+                })
+                .collect();
+            if pairs.is_empty() {
+                return None;
+            }
+            let original = pick(op, |k| pairs.iter().any(|p| p.0 == k));
+            let undo = if matches!(op, Op::Copy { .. }) {
+                // Undoing a copy recycles the copies, as Explorer does.
+                Op::Delete { paths: pairs.into_iter().map(|(_, _, to)| to.into()).collect(), recycle: true }
+            } else {
+                Op::Restore { items: pairs.into_iter().map(|(_, from, to)| (to, from)).collect() }
+            };
+            Some((undo, original))
         }
     }
 }
 
-/// Runs `op` and returns the item to select and the operation that undoes it.
-fn run_inner(op: &Op, mode: Mode) -> Result<(Option<String>, Option<Op>), String> {
+/// Runs `op` and returns the item to select, what finished, and how it ended.
+/// `Err`: nothing started.
+fn run_inner(op: &Op, mode: Mode) -> Result<(Option<String>, Vec<Done>, Ended), String> {
     let _com = Com::init();
     let fail = |what: &str, e: windows::core::Error| format!("Couldn't {what}: {}", e.message());
     unsafe {
@@ -418,12 +547,13 @@ fn run_inner(op: &Op, mode: Mode) -> Result<(Option<String>, Option<Op>), String
         let performed = fo.PerformOperations().map_err(|e| fail("finish", e));
         let _ = fo.Unadvise(advised);
         // Whatever finished before a failure or cancel can still be undone.
-        let undo = undo_of(op, std::mem::take(&mut *made.lock().unwrap_or_else(|e| e.into_inner())));
-        performed?;
-        if fo.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) {
-            return Ok((None, undo));
-        }
-        Ok((select, undo))
+        let done = std::mem::take(&mut *made.lock().unwrap_or_else(|e| e.into_inner()));
+        let ended = match performed {
+            Err(e) => Ended::Failed(e),
+            Ok(()) if fo.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) => Ended::Cancelled,
+            Ok(()) => Ended::Completed,
+        };
+        Ok((select, done, ended))
     }
 }
 
@@ -436,7 +566,7 @@ mod tests {
         let d = std::env::temp_dir().join(format!("fep-ops-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        long(&d)
     }
 
     #[test]
@@ -500,9 +630,9 @@ mod tests {
         fs::write(d.join("x.txt"), "x").unwrap();
         fs::create_dir(d.join("sub")).unwrap();
         let undo = |op: Op| {
-            let (_, undo) = run_inner(&op, Mode::Silent).unwrap_or_else(|e| panic!("{op:?}: {e}"));
+            let (_, done, _) = run_inner(&op, Mode::Silent).unwrap_or_else(|e| panic!("{op:?}: {e}"));
             // Same items, but kept out of the real Recycle Bin.
-            let undo = match undo.expect("undoable") {
+            let undo = match undo_of(&op, &done).expect("undoable").0 {
                 Op::Delete { paths, .. } => Op::Delete { paths, recycle: false },
                 undo => undo,
             };
@@ -527,10 +657,84 @@ mod tests {
         assert_eq!(names(), before);
         undo(Op::Delete { paths: vec![d.join("x.txt")], recycle: true });
         assert_eq!(fs::read_to_string(d.join("x.txt")).unwrap(), "x", "restored from the Recycle Bin");
-        let (_, none) =
-            run_inner(&Op::Delete { paths: vec![d.join("x.txt")], recycle: false }, Mode::Silent).unwrap();
-        assert_eq!(none, None, "permanent deletes can't be undone");
+        let permanent = Op::Delete { paths: vec![d.join("x.txt")], recycle: false };
+        let (_, done, _) = run_inner(&permanent, Mode::Silent).unwrap();
+        assert_eq!(undo_of(&permanent, &done), None, "permanent deletes can't be undone");
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Holds `path` open so Windows can't move it.
+    fn lock(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn a_move_that_fails_partway_can_undo_what_moved() {
+        let d = temp("partial");
+        fs::create_dir(d.join("dest")).unwrap();
+        fs::write(d.join("a.txt"), "a").unwrap();
+        fs::write(d.join("b.txt"), "b").unwrap();
+        let op = Op::Move { paths: vec![d.join("a.txt"), d.join("b.txt")], dest: d.join("dest") };
+        let held = lock(&d.join("b.txt"));
+        let (_, done, ended) = run_inner(&op, Mode::Silent).unwrap();
+        drop(held);
+        assert_ne!(ended, Ended::Completed);
+        assert!(d.join("dest").join("a.txt").exists() && d.join("b.txt").exists());
+        assert_eq!(completed(&op, &done), [true, false]);
+        let (undo, original) = undo_of(&op, &done).expect("the moved item can go back");
+        assert_eq!(original, Op::Move { paths: vec![d.join("a.txt")], dest: d.join("dest") });
+        let (_, done, ended) = run_inner(&undo, Mode::Silent).unwrap();
+        assert_eq!(ended, Ended::Completed);
+        assert_eq!(completed(&undo, &done), [true]);
+        assert!(d.join("a.txt").exists() && !d.join("dest").join("a.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn an_undo_that_fails_partway_splits_between_redo_and_undo() {
+        let d = temp("partial-undo");
+        fs::create_dir(d.join("dest")).unwrap();
+        fs::write(d.join("a.txt"), "a").unwrap();
+        fs::write(d.join("b.txt"), "b").unwrap();
+        let op = Op::Move { paths: vec![d.join("a.txt"), d.join("b.txt")], dest: d.join("dest") };
+        let (_, done, ended) = run_inner(&op, Mode::Silent).unwrap();
+        assert_eq!(ended, Ended::Completed);
+        let (undo, original) = undo_of(&op, &done).unwrap();
+        assert_eq!(original, op);
+
+        let held = lock(&d.join("dest").join("b.txt"));
+        let (_, done, ended) = run_inner(&undo, Mode::Silent).unwrap();
+        drop(held);
+        assert_ne!(ended, Ended::Completed);
+        let reversed = completed(&undo, &done);
+        assert_eq!(reversed, [true, false]);
+        assert!(d.join("a.txt").exists() && d.join("dest").join("b.txt").exists());
+        // Redo moves only a.txt again; Undo still has b.txt to put back.
+        assert_eq!(
+            pick(&original, |k| reversed[k]),
+            Op::Move { paths: vec![d.join("a.txt")], dest: d.join("dest") }
+        );
+        let rest = pick(&undo, |k| !reversed[k]);
+        assert_eq!(
+            pick(&original, |k| !reversed[k]),
+            Op::Move { paths: vec![d.join("b.txt")], dest: d.join("dest") }
+        );
+        let (_, done, _) = run_inner(&rest, Mode::Silent).unwrap();
+        assert_eq!(completed(&rest, &done), [true]);
+        assert!(d.join("b.txt").exists());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn nothing_finished_means_nothing_to_undo() {
+        let op = Op::Copy { paths: vec![PathBuf::from(r"C:\x\a.txt")], dest: PathBuf::from(r"C:\y") };
+        assert_eq!(undo_of(&op, &[]), None);
+        assert_eq!(completed(&op, &[]), [false]);
+        let done = [(Some(PathBuf::from(r"c:\X\A.TXT")), Some(r"C:\y\a.txt".to_string()))];
+        assert_eq!(completed(&op, &done), [true], "paths match ignoring case");
+        assert_eq!(Ended::Cancelled.status(), "Cancelled");
+        assert_eq!(Ended::Cancelled.result(Some("x".into())), Ok(None));
     }
 
     #[test]

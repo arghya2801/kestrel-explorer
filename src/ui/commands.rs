@@ -40,6 +40,8 @@ pub const CMD_COPY_TO_OTHER: usize = 118;
 pub const CMD_MOVE_TO_OTHER: usize = 119;
 /// First of the 7-Zip commands, one per `sevenzip::ACTIONS` entry (120..=127).
 pub const CMD_7ZIP: usize = 120;
+pub const CMD_TERMINAL: usize = 128;
+pub const CMD_EDITOR: usize = 129;
 
 /// Commands that change files. This PC lists drives, not files: they don't apply there.
 const CHANGES_FILES: [usize; 9] = [
@@ -104,9 +106,43 @@ pub(super) fn run(cmd: usize) -> bool {
             }
         }
         CMD_COPY_TO_OTHER | CMD_MOVE_TO_OTHER => to_other_pane(cmd == CMD_MOVE_TO_OTHER),
+        CMD_TERMINAL => terminal_here(),
+        CMD_EDITOR => open_in_editor(),
         _ => return false,
     }
     true
+}
+
+/// A terminal in the selected folder, or with no folder selected, in the open one.
+fn terminal_here() {
+    let dir = match selected_paths().into_iter().next() {
+        Some((dir, true)) => Some(dir),
+        _ => current_dir(),
+    };
+    let Some(dir) = dir.filter(|d| !crate::places::is_this_pc(d) && !crate::places::is_shell_device(d))
+    else {
+        return;
+    };
+    let Some(events) = with_app(|a| a.events.clone()) else { return };
+    spawn("terminal", move || {
+        if let Err(e) = crate::shell::terminal(&dir) {
+            events.send(Event::Message(format!("Couldn't open terminal: {e}")));
+        }
+    });
+}
+
+fn open_in_editor() {
+    let paths: Vec<PathBuf> = selected_paths().into_iter().map(|p| p.0).collect();
+    let Some(exe) = crate::shell::editor() else { return };
+    if paths.is_empty() || on_this_pc() {
+        return;
+    }
+    let Some(events) = with_app(|a| a.events.clone()) else { return };
+    spawn("editor", move || {
+        if let Err(e) = crate::shell::edit(&exe, &paths) {
+            events.send(Event::Message(format!("Couldn't open {}: {e}", crate::shell::editor_name(&exe))));
+        }
+    });
 }
 
 /// Runs a 7-Zip command on the selection, on a worker: 7-Zip shows its own progress and errors.
@@ -232,6 +268,16 @@ pub(super) fn context_menu(hwnd: HWND, lp: LPARAM) {
         let folder_selected = selected_paths().first().is_some_and(|p| p.1);
         add(CMD_OPEN_NEW_TAB, w!("Open in new &tab"), folder_selected);
         add(CMD_OPEN_OTHER_PANE, w!("Open in other pa&ne"), folder_selected);
+        let in_zip = current_dir().is_some_and(|d| d.ancestors().any(crate::shell::is_zip));
+        if has_selection
+            && files
+            && !in_zip
+            && let Some(exe) = crate::shell::editor()
+        {
+            let text = HSTRING::from(format!("Open in {}", crate::shell::editor_name(&exe)));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EDITOR, &text);
+        }
+        add(CMD_TERMINAL, w!("Open in termina&l"), files && !in_zip);
         let pin = pin_target();
         let pin_text = match &pin {
             Some(dir) if super::tree::is_pinned(dir) => w!("Unpin from &Quick access"),

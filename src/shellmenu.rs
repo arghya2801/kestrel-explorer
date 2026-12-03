@@ -12,9 +12,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, GCS_VERBW,
-    IContextMenu, IContextMenu2, IContextMenu3, ILFindLastID, ILFree, IShellFolder, SHBindToParent,
-    SHParseDisplayName,
+    CMF_EXPLORE, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, DEFCONTEXTMENU,
+    GCS_VERBW, IContextMenu, IContextMenu2, IContextMenu3, ILFindLastID, ILFree, IQueryAssociations,
+    IShellFolder, SHBindToParent, SHCreateDefaultContextMenu, SHGetDesktopFolder, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Interface, PCSTR, PCWSTR, Result, w};
@@ -88,7 +88,8 @@ impl Drop for Menu {
     }
 }
 
-/// The shell's menu for items in one folder.
+/// The shell's menu for `paths`. Items in one folder get that folder's menu. Items from
+/// several folders (search results) get the desktop's, which takes each item's full ID.
 fn build(paths: &[PathBuf], owner: HWND) -> Result<Menu> {
     let mut pidls = Pidls(Vec::new());
     unsafe {
@@ -98,8 +99,27 @@ fn build(paths: &[PathBuf], owner: HWND) -> Result<Menu> {
             pidls.0.push(pidl);
         }
         let folder: IShellFolder = SHBindToParent(pidls.0[0], None)?;
-        let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|&p| ILFindLastID(p) as *const _).collect();
-        let cm: IContextMenu = folder.GetUIObjectOf(owner, &children, None)?;
+        let cm: IContextMenu = if paths.iter().all(|p| p.parent() == paths[0].parent()) {
+            let children: Vec<*const ITEMIDLIST> =
+                pidls.0.iter().map(|&p| ILFindLastID(p) as *const _).collect();
+            folder.GetUIObjectOf(owner, &children, None)?
+        } else {
+            // Handlers are chosen by the first item's type, as Explorer does for a mixed selection.
+            let assoc: IQueryAssociations =
+                folder.GetUIObjectOf(owner, &[ILFindLastID(pidls.0[0]) as *const _], None)?;
+            let mut dcm = DEFCONTEXTMENU {
+                hwnd: owner,
+                psf: std::mem::ManuallyDrop::new(Some(SHGetDesktopFolder()?)),
+                cidl: pidls.0.len() as u32,
+                apidl: pidls.0.as_mut_ptr(),
+                punkAssociationInfo: std::mem::ManuallyDrop::new(Some(assoc.cast()?)),
+                ..Default::default()
+            };
+            let cm = SHCreateDefaultContextMenu(&dcm);
+            std::mem::ManuallyDrop::drop(&mut dcm.psf);
+            std::mem::ManuallyDrop::drop(&mut dcm.punkAssociationInfo);
+            cm?
+        };
         let menu = CreatePopupMenu()?;
         let menu = Menu { cm, menu, _pidls: pidls };
         menu.cm.QueryContextMenu(menu.menu, 0, FIRST_ID, LAST_ID, CMF_NORMAL | CMF_EXPLORE).ok()?;
@@ -343,6 +363,29 @@ mod tests {
         assert!(verb_id(&menu, "properties").is_some(), "Alt+Enter finds Properties");
         assert_eq!(verb_id(&menu, "no-such-verb"), None);
         drop(menu);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn menu_for_same_names_in_different_folders_keeps_each_item() {
+        let d = std::env::temp_dir().join(format!("fep-menu-mixed-{}", std::process::id()));
+        let paths = vec![d.join("a").join("same.txt"), d.join("b").join("same.txt")];
+        for p in &paths {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let _ole = crate::shell::Com::init();
+        let menu = build(&paths, HWND::default()).unwrap();
+        assert!(verb_id(&menu, "properties").is_some());
+        // The menu hands its handlers the desktop's data object for the same absolute IDs.
+        let data: windows::Win32::System::Com::IDataObject = unsafe {
+            let ids: Vec<*const ITEMIDLIST> = menu._pidls.0.iter().map(|&p| p as *const ITEMIDLIST).collect();
+            SHGetDesktopFolder().unwrap().GetUIObjectOf(HWND::default(), &ids, None).unwrap()
+        };
+        let got = crate::dnd::paths_of(&data);
+        drop(menu);
+        assert_eq!(got.len(), 2);
+        assert!(got[0].ends_with(r"a\same.txt") && got[1].ends_with(r"b\same.txt"), "{got:?}");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

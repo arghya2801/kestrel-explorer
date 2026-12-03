@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::HSTRING;
 
-use crate::listing::{Snapshot, list_dir};
+use crate::listing::Snapshot;
 
 /// "srv" for `\\srv` (a computer, not a share or a path inside one).
 pub fn server_of(path: &Path) -> Option<String> {
@@ -81,12 +81,13 @@ pub fn list_shares(server: &str) -> io::Result<Snapshot> {
 }
 
 /// Lists a folder, a computer's shares for `\\server`, This PC's drives, or the inside of a .zip.
-pub fn list_location(dir: &Path) -> io::Result<Snapshot> {
+/// A folder listing stops with `Interrupted` once `cancelled` says so.
+pub fn list_location(dir: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Snapshot> {
     match server_of(dir) {
         Some(server) => list_shares(&server),
         None if crate::places::is_this_pc(dir) => crate::places::list_this_pc(),
         None if crate::shell::in_archive(dir) => crate::shell::list_archive(dir),
-        None => list_dir(dir),
+        None => crate::listing::list_dir_until(dir, cancelled),
     }
 }
 

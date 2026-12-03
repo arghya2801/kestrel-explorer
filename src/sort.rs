@@ -108,7 +108,7 @@ impl Query {
                 && let Some(bytes) = parse_size(n)
             {
                 if op == '>' {
-                    q.min_size = Some(bytes + 1)
+                    q.min_size = Some(bytes.saturating_add(1))
                 } else {
                     q.max_size = Some(bytes.saturating_sub(1))
                 }
@@ -158,14 +158,20 @@ fn parse_size(text: &str) -> Option<u64> {
 
 /// "7d", "12h" as FILETIME ticks (100 ns).
 fn parse_age(text: &str) -> Option<u64> {
-    let (n, unit) = text.split_at(text.len().checked_sub(1)?);
-    let hours = match unit {
-        "h" => 1,
-        "d" => 24,
-        "w" => 24 * 7,
-        _ => return None,
+    let (n, hours) = if let Some(n) = text.strip_suffix('h') {
+        (n, 1)
+    } else if let Some(n) = text.strip_suffix('d') {
+        (n, 24)
+    } else {
+        (text.strip_suffix('w')?, 24 * 7)
     };
-    Some(n.parse::<u64>().ok()? * hours * 3600 * 10_000_000)
+    n.parse::<u64>().ok()?.checked_mul(hours * 3600 * 10_000_000)
+}
+
+/// Whether entry `i` is shown. Protected system files stay out unless asked for, even with
+/// hidden items shown. The list and the subfolder search both use this.
+pub fn visible(s: &Snapshot, i: usize, show_hidden: bool, show_system: bool) -> bool {
+    (show_hidden || !s.is_hidden(i)) && (show_system || !s.is_protected(i))
 }
 
 /// Visible entries in display order. Ties on size/date fall back to name, ascending.
@@ -177,9 +183,8 @@ pub fn sorted_order(
     dir_sizes: &HashMap<Vec<u16>, u64>,
 ) -> Vec<u32> {
     let prefs = crate::prefs::get();
-    // Protected system files stay out unless asked for, even with hidden items shown.
-    let shown = |i: usize| (show_hidden || !s.is_hidden(i)) && (prefs.show_system || !s.is_protected(i));
-    let mut v: Vec<u32> = (0..s.len() as u32).filter(|&i| shown(i as usize)).collect();
+    let mut v: Vec<u32> =
+        (0..s.len() as u32).filter(|&i| visible(s, i as usize, show_hidden, prefs.show_system)).collect();
 
     let mut keys = Vec::new();
     let mut buf = vec![0u16; 1024];
@@ -312,6 +317,16 @@ mod tests {
         assert_eq!(pick("modified:>1w"), [1]);
         assert_eq!(pick("BIG size:>1mb"), [1]);
         assert_eq!(pick("size:huge"), Vec::<usize>::new(), "unparseable conditions are name words");
+        assert_eq!(pick("modified:<24h"), [0, 2]);
+        assert_eq!(pick("size:>99999999999999999999gb"), Vec::<usize>::new());
+        for odd in
+            ["modified:<7é", "modified:<", "modified:<d", "modified:<é", "modified:>18446744073709551615w"]
+        {
+            let q = Query::parse(odd, now);
+            assert_eq!((q.after, q.before), (None, None), "{odd} is a name word, not a date");
+        }
+        assert_eq!(parse_age("18446744073709551615h"), None, "too far back to count");
+        assert_eq!(parse_age("2w"), Some(14 * DAY));
         let q = Query::parse("Report content:Total Due", now);
         assert_eq!(
             (q.name, q.content),

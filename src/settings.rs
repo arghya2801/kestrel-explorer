@@ -46,6 +46,8 @@ pub struct Settings {
     pub folder_sorts: Vec<(PathBuf, Sort)>,
     /// Appearance, files, tabs, sidebar and terminal preferences.
     pub prefs: crate::prefs::Prefs,
+    /// The program "Open in" runs; empty means Notepad++ when it's installed.
+    pub editor: String,
 }
 
 impl Default for Settings {
@@ -77,6 +79,7 @@ impl Default for Settings {
             grouped: Vec::new(),
             folder_sorts: Vec::new(),
             prefs: crate::prefs::Prefs::default(),
+            editor: String::new(),
         }
     }
 }
@@ -193,8 +196,15 @@ impl Settings {
                         s.tabs.push(tab);
                     }
                 }
+                // Follows its tab's line; older versions ignore it.
+                "tab_history" => {
+                    if let Some(tab) = s.tabs.last_mut() {
+                        tab.parse_history(value);
+                    }
+                }
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
                 "last_folder" => s.last_folder = (!value.is_empty()).then(|| PathBuf::from(value)),
+                "editor" => s.editor = value.to_string(),
                 _ => {
                     s.prefs.parse(key, value);
                 }
@@ -242,6 +252,9 @@ impl Settings {
         }
         out += &format!("tabs_collapsed={}\n", self.tabs_collapsed);
         out += &self.prefs.to_text();
+        if !self.editor.is_empty() {
+            out += &format!("editor={}\n", self.editor);
+        }
         for (p, sort) in self.folder_sorts.iter().filter(|(p, _)| rememberable(p)) {
             let key = KEYS.iter().find(|(k, _)| *k == sort.key).map_or("Name", |k| k.1);
             out += &format!("folder_sort={},{key},{}\n", encode_path(p), sort.descending);
@@ -259,6 +272,9 @@ impl Settings {
         out += &format!("active_tab={}\n", self.active_tab);
         for tab in &self.tabs {
             out += &format!("tab={}\n", tab.text());
+            if let Some(history) = tab.history_text() {
+                out += &format!("tab_history={history}\n");
+            }
         }
         out
     }
@@ -288,16 +304,33 @@ impl Settings {
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(self.to_text().as_bytes())?;
+        replace_file(path, self.to_text().as_bytes())
+    }
+}
+
+/// Writes `bytes` to a temp file of its own beside `path`, then renames it over `path` in
+/// one step. Each write gets a fresh temp name, so other Kestrel processes saving the same
+/// file can't write into it.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path) // replaces the old file in one step
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
+    written
 }
 
 /// Moves (and if needed shrinks) a saved window rect `(x, y, w, h)` so it lies
@@ -338,6 +371,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_saves_never_leave_a_torn_or_stray_file() {
+        let dir = std::env::temp_dir().join(format!("fep-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.txt");
+        let texts: Vec<String> = (0..8)
+            .map(|i| {
+                format!(
+                    "{i}
+"
+                )
+                .repeat(5000)
+            })
+            .collect();
+        std::thread::scope(|s| {
+            for text in &texts {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..20 {
+                        // Another process may hold the target for a moment; that save just fails.
+                        let _ = replace_file(path, text.as_bytes());
+                    }
+                });
+            }
+        });
+        let got = std::fs::read_to_string(&path).unwrap();
+        assert!(texts.contains(&got), "a whole file from one writer");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["settings.txt"], "no temp files left behind");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn round_trips_through_text() {
         let s = Settings {
             window: Some((10, -20, 1200, 800)),
@@ -361,6 +426,8 @@ mod tests {
                 split: true,
                 right_active: true,
                 ratio: 600,
+                back: vec![PathBuf::from(r"C:\older"), PathBuf::from("This PC")],
+                forward: vec![PathBuf::from(r"\\server\share;x")],
             }],
             active_tab: 0,
             pins: vec![PathBuf::from(r"C:\pinned,=Ü")],
@@ -375,6 +442,7 @@ mod tests {
                 Sort { key: SortKey::Modified, descending: true },
             )],
             prefs: crate::prefs::Prefs { show_extensions: false, accent: 2, ..Default::default() },
+            editor: r"C:\Program Files\Microsoft VS Code\Code.exe".into(),
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
     }
@@ -407,6 +475,24 @@ mod tests {
         assert!(!s.show_hidden);
         assert_eq!(s.split, None);
         assert_eq!(s.last_folder, None);
+    }
+
+    #[test]
+    fn tab_history_keeps_the_nearest_entries() {
+        let tab = SavedTab {
+            folder: PathBuf::from(r"C:\now"),
+            other: None,
+            split: false,
+            right_active: false,
+            ratio: 500,
+            back: (0..25).map(|i| PathBuf::from(format!(r"C:\{i}"))).collect(),
+            forward: Vec::new(),
+        };
+        let s = Settings::parse(&Settings { tabs: vec![tab], ..Default::default() }.to_text());
+        assert_eq!(s.tabs[0].back.len(), HISTORY_KEPT);
+        assert_eq!(s.tabs[0].back.first(), Some(&PathBuf::from(r"C:\5")));
+        assert_eq!(s.tabs[0].back.last(), Some(&PathBuf::from(r"C:\24")));
+        assert!(s.tabs[0].forward.is_empty());
     }
 
     #[test]
@@ -467,7 +553,13 @@ pub struct SavedTab {
     pub split: bool,
     pub right_active: bool,
     pub ratio: i32,
+    /// The first pane's Back and Forward folders, nearest last.
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
 }
+
+/// Back and Forward entries kept per tab across restarts.
+const HISTORY_KEPT: usize = 20;
 
 // Encode UTF-16 units so commas, line breaks and unpaired surrogates round-trip.
 fn encode_path(path: &Path) -> String {
@@ -504,7 +596,29 @@ impl SavedTab {
             ratio,
             folder: decode_path(parts[3])?,
             other,
+            back: Vec::new(),
+            forward: Vec::new(),
         })
+    }
+    /// `back,forward`, each a `;`-separated list of encoded paths.
+    fn parse_history(&mut self, text: &str) {
+        let paths =
+            |list: &str| list.split(';').filter_map(decode_path).filter(|p| rememberable(p)).collect();
+        if let Some((back, forward)) = text.split_once(',') {
+            (self.back, self.forward) = (paths(back), paths(forward));
+        }
+    }
+    fn history_text(&self) -> Option<String> {
+        let paths = |list: &[PathBuf]| {
+            let list: Vec<_> = list.iter().filter(|p| rememberable(p)).collect();
+            list[list.len().saturating_sub(HISTORY_KEPT)..]
+                .iter()
+                .map(|p| encode_path(p))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let (back, forward) = (paths(&self.back), paths(&self.forward));
+        (!back.is_empty() || !forward.is_empty()).then(|| format!("{back},{forward}"))
     }
     fn text(&self) -> String {
         format!(

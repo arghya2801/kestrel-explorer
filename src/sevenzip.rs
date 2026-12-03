@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW,
 };
-use windows::core::{HSTRING, w};
+use windows::core::HSTRING;
 
 /// Extensions 7-Zip opens as archives.
 const ARCHIVES: [&str; 26] = [
@@ -45,19 +45,23 @@ pub const ACTIONS: [Action; 8] = [
 pub fn install_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIR.get_or_init(|| {
-        [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().find_map(read_path).map(PathBuf::from)
+        [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE]
+            .into_iter()
+            .find_map(|root| registry_text(root, r"Software\7-Zip", "Path"))
+            .map(PathBuf::from)
     })
     .as_deref()
 }
 
-fn read_path(root: HKEY) -> Option<String> {
+/// A registry string value; `value` "" reads the key's default value.
+pub(crate) fn registry_text(root: HKEY, key: &str, value: &str) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = (buf.len() * 2) as u32;
     unsafe {
         RegGetValueW(
             root,
-            w!(r"Software\7-Zip"),
-            &HSTRING::from("Path"),
+            &HSTRING::from(key),
+            &HSTRING::from(value),
             RRF_RT_REG_SZ,
             None,
             Some(buf.as_mut_ptr().cast()),

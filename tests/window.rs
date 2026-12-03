@@ -608,7 +608,8 @@ fn changes_on_disk_show_up_and_keep_the_selection() {
     assert!(pump_until(WAIT, || rows(list) == ["0new.txt", "c.txt", "z.txt"]), "{:?}", rows(list));
     assert_eq!(selected(list), ["c.txt"]);
     assert!(status_text(hwnd).starts_with("3 items    1 selected, "), "{}", status_text(hwnd));
-    assert!(status_text(hwnd).ends_with(" free"), "{}", status_text(hwnd));
+    // Free space follows the rows.
+    assert!(pump_until(WAIT, || status_text(hwnd).ends_with(" free")), "{}", status_text(hwnd));
     close(hwnd);
 }
 
@@ -981,6 +982,18 @@ fn settings_shape_the_window_and_are_captured_on_close() {
     assert_eq!(saved.columns, s.columns);
     assert_eq!(saved.last_folder.as_deref(), Some(t.0.as_path()));
     assert!(saved.window.is_some_and(|(_, _, w, h)| w > 0 && h > 0));
+}
+
+#[test]
+fn preferences_are_captured_on_close() {
+    let t = TempDir::new("prefs-captured");
+    let before = kestrel::prefs::get();
+    let hwnd = open(&t.0);
+    let changed = kestrel::prefs::Prefs { accent: 3, show_extensions: !before.show_extensions, ..before };
+    kestrel::prefs::set(changed);
+    close(hwnd);
+    kestrel::prefs::set(before);
+    assert_eq!(ui::take_final_settings().expect("captured on close").prefs, changed);
 }
 
 #[test]
@@ -1861,6 +1874,8 @@ fn session_restores_tabs_and_both_folders() {
                 split: true,
                 right_active: true,
                 ratio: 620,
+                back: Vec::new(),
+                forward: Vec::new(),
             },
             SavedTab {
                 folder: t.0.join("three"),
@@ -1868,6 +1883,8 @@ fn session_restores_tabs_and_both_folders() {
                 split: false,
                 right_active: false,
                 ratio: 500,
+                back: vec![t.0.join("one")],
+                forward: vec![t.0.join("two")],
             },
         ],
         active_tab: 0,
@@ -1889,6 +1906,10 @@ fn session_restores_tabs_and_both_folders() {
     assert_eq!(saved.tabs[0].folder, t.0.join("two"));
     assert_eq!(saved.tabs[0].other, Some(t.0.join("one")));
     assert_eq!(saved.tabs[0].ratio, 620);
+    assert_eq!(
+        (saved.tabs[1].back.clone(), saved.tabs[1].forward.clone()),
+        (vec![t.0.join("one")], vec![t.0.join("two")])
+    );
     assert_eq!(Settings::parse(&saved.to_text()).tabs, saved.tabs);
 }
 
