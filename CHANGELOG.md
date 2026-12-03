@@ -6,6 +6,35 @@ Add a line under **Unreleased** with each change. When cutting a release, rename
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-04
+
+### Added
+- SFTP servers, through Windows' own OpenSSH client. Save servers in More > SFTP servers (or the command palette): host, port, user, key file and start folder; passwords go to Windows Credential Manager. Saved servers appear in the sidebar. Browse them like folders, open files (a downloaded copy opens), upload and download by paste, drag into a server folder or copy/move to the other pane, and rename, delete or make folders on the server. Transfers never overwrite an existing item. Unknown host keys ask before connecting. (#30)
+- View > Columns: every parent folder of the open one as a column left of the file list, each listing its subfolders with the path's folder tinted; click any to open it. The columns scroll sideways (scroll bar, Shift+wheel or a touchpad swipe) and start next to the file list. (#31)
+- Right-click "Open in terminal" opens the selected folder, or the open one. (#29)
+- Right-click "Open in Notepad++", or in any editor set in Settings > Keyboard > Editor.
+- Each tab keeps its Back and Forward history across restarts.
+
+### Changed
+- Rows show before the drive's free space is known; the free space follows.
+- Folder sizes show "+" when part of a folder couldn't be read, and "?" when none of it could.
+- Undo and Redo after an operation that stopped partway reverse only the items that finished; a cancelled operation reads Cancelled in File operations.
+- Only the first Kestrel running owns the saved session; another one started beside it opens its own windows without overwriting the session.
+- Compare panes updates the toolbar once instead of once per selected row.
+
+### Fixed
+- Preferences reset after a restart when Settings wasn't opened that session. (#28)
+- Names with unusual characters (unpaired UTF-16 surrogates) could reach the wrong file in file operations, search and folder sizes.
+- The full Windows menu and Properties failed for search results from different folders.
+- An older sort could replace a newer one after grouping or folder sizes changed.
+- `modified:` filters with some inputs (`<7é`, very large ages) could fail.
+- Search entered protected system folders when hidden items were shown.
+- Hiding the preview pane could still start or show a pending preview.
+- File lists pasted or dropped from older non-Unicode programs decoded names wrongly.
+- A replaced listing of a slow or large folder kept running; it now stops early.
+- Content search read whole large files and ignored Esc until a folder finished.
+- Saves from two Kestrel processes at once could interfere.
+
 ## [1.4.0] - 2026-11-05
 
 ### Added
