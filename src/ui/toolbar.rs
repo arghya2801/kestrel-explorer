@@ -69,6 +69,10 @@ pub const GROUP_NONE: usize = 259;
 pub const GROUP_DATE: usize = 260;
 /// Narrows the vertical tab column to badges, or widens it again.
 pub const TABS_COLLAPSE: usize = 261;
+/// The SFTP servers window.
+pub const SERVERS: usize = 262;
+/// View > Columns: parent folders as columns left of the file list.
+pub const COLUMNS_VIEW: usize = 264;
 const RELEASES: &str = "https://github.com/arghya2801/kestrel-explorer/releases/latest";
 
 /// Logical y where the toolbar row ends and the tab strip starts.
@@ -227,9 +231,14 @@ pub(super) fn execute(id: usize) -> bool {
                 }
             });
         }
+        SERVERS => super::servers::open(hwnd),
         TERMINAL => {
             if let Some((dir, events)) = with_app(|a| {
-                let dir = a.view.browser.dir().filter(|d| !crate::places::is_this_pc(d))?;
+                let dir = a
+                    .view
+                    .browser
+                    .dir()
+                    .filter(|d| !crate::places::is_this_pc(d) && !crate::sftp::is_remote(d))?;
                 Some((dir.to_path_buf(), a.events.clone()))
             })
             .flatten()
@@ -243,6 +252,7 @@ pub(super) fn execute(id: usize) -> bool {
         }
         OPERATIONS => dialogs::operations(hwnd),
         DETAILS | GRID => super::grid::set(id == GRID),
+        COLUMNS_VIEW => super::columns::toggle(),
         id if (THUMBS..THUMBS + THUMB_SIZES.len()).contains(&id) => {
             super::grid::set_size(THUMB_SIZES[id - THUMBS].0)
         }
@@ -383,7 +393,7 @@ fn popup(hwnd: HWND, kind: usize) {
 
 /// Puts the items of menu `kind` (Sort, View, More or Help) into `menu`.
 fn fill(menu: HMENU, kind: usize) {
-    let Some((sort, hidden, preview, grid, size, grouped, split, sync, vertical)) = with_app(|a| {
+    let Some((sort, hidden, preview, grid, size, grouped, split, sync, vertical, columns)) = with_app(|a| {
         (
             a.view.browser.sort,
             a.view.browser.show_hidden,
@@ -394,6 +404,7 @@ fn fill(menu: HMENU, kind: usize) {
             a.split_view,
             a.sync_panes,
             a.vertical_tabs,
+            a.columns.on,
         )
     }) else {
         return;
@@ -424,6 +435,8 @@ fn fill(menu: HMENU, kind: usize) {
                 for (i, &(px, label)) in THUMB_SIZES.iter().enumerate() {
                     item(menu, THUMBS + i, label, grid && size == px);
                 }
+                separator(menu);
+                item(menu, COLUMNS_VIEW, "&Columns (parent folders on the left)", columns);
                 separator(menu);
                 submenu(menu, "&Show", |sub| {
                     item(sub, HIDDEN, "&Hidden items", hidden);
@@ -499,6 +512,7 @@ fn fill(menu: HMENU, kind: usize) {
                 item(menu, commands::CMD_MORE_OPTIONS, "&Windows context menu", false);
                 separator(menu);
                 item(menu, TERMINAL, "Open &terminal here", false);
+                item(menu, SERVERS, "SFTP ser&vers…", false);
                 item(menu, OPERATIONS, "File &operations", false);
                 item(menu, NEW_WINDOW, "New &window", false);
             }

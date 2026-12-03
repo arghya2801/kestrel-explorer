@@ -58,6 +58,7 @@ const SIDEBAR_QUICK: usize = 58;
 const SIDEBAR_NETWORK: usize = 59;
 const SIDEBAR_FOLLOW: usize = 60;
 const TERMINAL: usize = 61;
+const EDITOR: usize = 67;
 /// The Keyboard page: commands and their keys, a box that takes a key press, and its buttons.
 const KEY_LIST: usize = 62;
 const HOTKEY: usize = 63;
@@ -378,6 +379,7 @@ unsafe fn create(owner: HWND, guide: bool, class: PCWSTR, operations: bool) -> w
                         Some("Windows PowerShell|PowerShell 7 (pwsh)|Windows Terminal|Command Prompt".into()),
                         false,
                     ),
+                    (KEYBOARD, EDITOR, "&Editor (.exe; empty uses Notepad++)", None, false),
                 ];
                 for (page, id, label, choices, check) in fields {
                     let label_hwnd = child(
@@ -611,6 +613,7 @@ fn fill(hwnd: HWND, s: &Settings) {
         Terminal::CommandPrompt,
     ];
     select(TERMINAL, terminals.iter().position(|&t| t == p.terminal).unwrap_or(0));
+    text(EDITOR, s.editor.clone());
 }
 
 /// The Keyboard page's list: every command keys.txt can bind, with your keys or the built-in.
@@ -759,7 +762,12 @@ fn read(hwnd: HWND) -> std::result::Result<Settings, String> {
     } else {
         Some(crate::browser::parse_location(&folder, None).ok_or("Enter an absolute folder path.")?)
     };
+    let editor = window_text(field(hwnd, EDITOR)).trim().trim_matches('"').to_string();
+    if !editor.is_empty() && !std::path::Path::new(&editor).is_file() {
+        return Err("Editor: enter the full path to a program, or leave it empty for Notepad++.".into());
+    }
     Ok(Settings {
+        editor,
         theme: match selected(THEME) {
             1 => ThemeChoice::Light,
             2 => ThemeChoice::Dark,

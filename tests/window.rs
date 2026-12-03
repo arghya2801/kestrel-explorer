@@ -608,7 +608,8 @@ fn changes_on_disk_show_up_and_keep_the_selection() {
     assert!(pump_until(WAIT, || rows(list) == ["0new.txt", "c.txt", "z.txt"]), "{:?}", rows(list));
     assert_eq!(selected(list), ["c.txt"]);
     assert!(status_text(hwnd).starts_with("3 items    1 selected, "), "{}", status_text(hwnd));
-    assert!(status_text(hwnd).ends_with(" free"), "{}", status_text(hwnd));
+    // Free space follows the rows.
+    assert!(pump_until(WAIT, || status_text(hwnd).ends_with(" free")), "{}", status_text(hwnd));
     close(hwnd);
 }
 
@@ -981,6 +982,18 @@ fn settings_shape_the_window_and_are_captured_on_close() {
     assert_eq!(saved.columns, s.columns);
     assert_eq!(saved.last_folder.as_deref(), Some(t.0.as_path()));
     assert!(saved.window.is_some_and(|(_, _, w, h)| w > 0 && h > 0));
+}
+
+#[test]
+fn preferences_are_captured_on_close() {
+    let t = TempDir::new("prefs-captured");
+    let before = kestrel::prefs::get();
+    let hwnd = open(&t.0);
+    let changed = kestrel::prefs::Prefs { accent: 3, show_extensions: !before.show_extensions, ..before };
+    kestrel::prefs::set(changed);
+    close(hwnd);
+    kestrel::prefs::set(before);
+    assert_eq!(ui::take_final_settings().expect("captured on close").prefs, changed);
 }
 
 #[test]
@@ -1861,6 +1874,8 @@ fn session_restores_tabs_and_both_folders() {
                 split: true,
                 right_active: true,
                 ratio: 620,
+                back: Vec::new(),
+                forward: Vec::new(),
             },
             SavedTab {
                 folder: t.0.join("three"),
@@ -1868,6 +1883,8 @@ fn session_restores_tabs_and_both_folders() {
                 split: false,
                 right_active: false,
                 ratio: 500,
+                back: vec![t.0.join("one")],
+                forward: vec![t.0.join("two")],
             },
         ],
         active_tab: 0,
@@ -1889,6 +1906,10 @@ fn session_restores_tabs_and_both_folders() {
     assert_eq!(saved.tabs[0].folder, t.0.join("two"));
     assert_eq!(saved.tabs[0].other, Some(t.0.join("one")));
     assert_eq!(saved.tabs[0].ratio, 620);
+    assert_eq!(
+        (saved.tabs[1].back.clone(), saved.tabs[1].forward.clone()),
+        (vec![t.0.join("one")], vec![t.0.join("two")])
+    );
     assert_eq!(Settings::parse(&saved.to_text()).tabs, saved.tabs);
 }
 
@@ -2986,4 +3007,86 @@ fn seven_zip_commands_compress_and_extract() {
     let out = t.0.join("notes").join("notes.txt");
     assert!(pump_until(slow, || std::fs::read_to_string(&out).is_ok_and(|s| s == "seven")));
     close(hwnd);
+}
+
+#[test]
+fn columns_show_the_parents_and_picking_one_opens_it() {
+    let t = TempDir::new("columns");
+    for dir in [r"a\b\c", r"a\b\other", r"a\sibling"] {
+        std::fs::create_dir_all(t.0.join(dir)).unwrap();
+    }
+    std::fs::write(t.0.join(r"a\b\c\inside.txt"), "").unwrap();
+    std::fs::write(t.0.join(r"a\b\other\there.txt"), "").unwrap();
+    let hwnd = open(&t.0.join(r"a\b\c"));
+    let list = list_of(hwnd);
+    assert!(pump_until(WAIT, || rows(list) == ["inside.txt"]));
+    command(hwnd, ui::toolbar::COLUMNS_VIEW);
+    // The test window itself stays hidden: check the controls' own visible flag.
+    let shown = |w: HWND| unsafe { GetWindowLongW(w, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
+    let strip = unsafe { FindWindowExW(Some(hwnd), None, w!("KestrelColumnStrip"), None) }.unwrap();
+    // One column per parent up to the drive, left to right; the last two are a and b.
+    let columns = || -> Vec<HWND> {
+        (0..64)
+            .map_while(|i| unsafe { GetDlgItem(Some(strip), 100 + i) }.ok())
+            .filter(|&c| shown(c))
+            .collect()
+    };
+    let from_end = |k: usize| {
+        let all = columns();
+        all[all.len() - 1 - k]
+    };
+    // Each column is a list view like the file list: its rows, and which one is selected. The
+    // folder on the path is tinted, not selected: none is, until a click.
+    let items = |lv: HWND| -> (Vec<String>, isize) {
+        let selected = unsafe {
+            SendMessageW(lv, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_SELECTED as isize)))
+        };
+        (rows(lv), selected.0)
+    };
+    let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let depth = t.0.join(r"a\b").components().count() - 1;
+    assert!(pump_until(WAIT, || columns().len() == depth), "{} columns for {depth} parents", columns().len());
+    assert!(
+        pump_until(WAIT, || items(from_end(0)) == (names(&["c", "other"]), -1)),
+        "{:?}",
+        items(from_end(0))
+    );
+    assert!(
+        pump_until(WAIT, || items(from_end(1)) == (names(&["b", "sibling"]), -1)),
+        "{:?}",
+        items(from_end(1))
+    );
+    assert!(!rows(columns()[0]).is_empty(), "the drive's own folders in the first column");
+
+    // The strip starts at its right end, by the file list; Shift+wheel scrolls it back.
+    let position = || {
+        let mut info =
+            SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+        unsafe { GetScrollInfo(strip, SB_HORZ, &mut info) }.unwrap();
+        (info.nPos, info.nMax + 1 - info.nPage as i32)
+    };
+    let (at, end) = position();
+    assert!(end > 0, "deep temp folders don't fit: the strip scrolls");
+    assert_eq!(at, end);
+    let shift_wheel_up =
+        WPARAM(((120u16 as usize) << 16) | windows::Win32::System::SystemServices::MK_SHIFT.0 as usize);
+    unsafe { SendMessageW(from_end(0), WM_MOUSEWHEEL, Some(shift_wheel_up), Some(LPARAM(0))) };
+    assert!(position().0 < end, "{:?}", position());
+
+    // Picking "other" in b's column opens it; the columns keep the same parents and the strip
+    // goes back to its right end.
+    select_row(from_end(0), 1);
+    assert!(pump_until(WAIT, || rows(list) == ["there.txt"]), "{:?}", rows(list));
+    assert!(
+        pump_until(WAIT, || items(from_end(0)) == (names(&["c", "other"]), -1)),
+        "{:?}",
+        items(from_end(0))
+    );
+    assert!(pump_until(WAIT, || position().0 == position().1));
+
+    // Off again: the strip hides, and the window remembers it's off.
+    command(hwnd, ui::toolbar::COLUMNS_VIEW);
+    assert!(pump_until(WAIT, || !shown(strip)));
+    close(hwnd);
+    assert!(!ui::take_final_settings().unwrap().column_view);
 }

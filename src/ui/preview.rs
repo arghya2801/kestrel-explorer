@@ -161,6 +161,11 @@ pub(super) fn toggle(main: HWND) {
     if show {
         selection_changed(main);
     } else {
+        // A pending preview neither starts nor lands once the pane is gone.
+        unsafe {
+            let _ = KillTimer(Some(main), TIMER);
+        }
+        with_app(|a| a.preview.token += 1);
         send(Cmd::Clear);
     }
 }
@@ -197,8 +202,9 @@ pub(super) fn on_timer(main: HWND, id: usize) -> bool {
     unsafe {
         let _ = KillTimer(Some(main), TIMER);
     }
-    let path = super::focused_path();
-    show(path);
+    if is_visible() {
+        show(super::focused_path());
+    }
     true
 }
 
@@ -214,6 +220,12 @@ fn show(target: Option<(PathBuf, bool)>) {
         Some((path, false)) => path,
         _ => return finish(token, Shown::Nothing("Select a file to preview.")),
     };
+    if crate::sftp::is_remote(&path) {
+        return finish(
+            token,
+            Shown::Nothing("Files on a server open with a double-click; they aren't previewed."),
+        );
+    }
     if is_text(&path) {
         spawn("preview-text", move || {
             let shown = match crate::crash::guard(|| read_text(&path)).and_then(Result::ok) {

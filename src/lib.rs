@@ -18,6 +18,7 @@ pub mod search;
 pub mod session;
 pub mod settings;
 pub mod sevenzip;
+pub mod sftp;
 pub mod shell;
 pub mod shellmenu;
 pub mod sort;

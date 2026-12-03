@@ -191,6 +191,36 @@ pub fn terminal(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The program "Open in" runs: the one chosen in Settings, or Notepad++ when it's installed.
+pub fn editor() -> Option<PathBuf> {
+    let chosen = crate::prefs::editor();
+    if !chosen.trim().is_empty() {
+        return Some(PathBuf::from(chosen.trim()));
+    }
+    static NOTEPAD_PLUS_PLUS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    NOTEPAD_PLUS_PLUS
+        .get_or_init(|| {
+            use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+            [r"Software\Notepad++", r"Software\WOW6432Node\Notepad++"]
+                .into_iter()
+                .filter_map(|key| crate::sevenzip::registry_text(HKEY_LOCAL_MACHINE, key, ""))
+                .map(|dir| PathBuf::from(dir).join("notepad++.exe"))
+                .find(|exe| exe.is_file())
+        })
+        .clone()
+}
+
+/// The menu's name for `exe`: its file name without .exe.
+pub fn editor_name(exe: &Path) -> String {
+    let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if stem.eq_ignore_ascii_case("notepad++") { "Notepad++".into() } else { stem }
+}
+
+/// Opens `paths` in `exe`, passed as arguments, never as shell code.
+pub fn edit(exe: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
+    std::process::Command::new(exe).args(paths).spawn().map(drop)
+}
+
 /// Folder, folder-background and drive menus that can offer "Open in Kestrel" (per user).
 const MENU_KEYS: [&str; 3] = [
     r"Software\Classes\Directory\shell\Kestrel",
@@ -316,12 +346,15 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let s = crate::network::list_location(&zip).unwrap();
+        let s = crate::network::list_location(&zip, &|| false).unwrap();
         let mut found: Vec<_> =
             (0..s.len()).map(|i| (s.name_string(i), s.is_dir(i), s.entries[i].size)).collect();
         found.sort();
         assert_eq!(found, [("a.txt".to_string(), false, 5), ("sub".to_string(), true, 0)]);
-        assert_eq!(crate::network::list_location(&zip.join("sub")).unwrap().name_string(0), "b.txt");
+        assert_eq!(
+            crate::network::list_location(&zip.join("sub"), &|| false).unwrap().name_string(0),
+            "b.txt"
+        );
         assert_eq!(open(&zip, HWND::default()), Ok(Some(zip.clone())));
         let out = dir.join("out");
         std::fs::create_dir(&out).unwrap();

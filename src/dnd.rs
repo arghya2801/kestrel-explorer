@@ -126,7 +126,9 @@ mod tests {
         let _com = crate::shell::Com::init();
         let d = std::env::temp_dir().join(format!("fep-dnd-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let paths = vec![d.join("one.txt"), d.join("two words.txt")];
+        // Search results drag items from several folders at once.
+        let paths = vec![d.join("one.txt"), d.join("two words.txt"), d.join("sub").join("one.txt")];
+        std::fs::create_dir_all(d.join("sub")).unwrap();
         for p in &paths {
             std::fs::write(p, "").unwrap();
         }
