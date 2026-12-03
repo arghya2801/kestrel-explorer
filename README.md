@@ -242,5 +242,5 @@ The ignored executable-icon and visual-capture diagnostics can be run separately
 | src/settings.rs, session.rs | Preferences and session persistence |
 | src/watch.rs | Folder change notifications |
 | src/ui.rs, src/ui/ | Window, panes, tabs, sidebar, toolbar, dialogs, thumbnails and previews |
-| res/make_icon.py | Application icon |
+| res/app.ico | Application icon |
 
