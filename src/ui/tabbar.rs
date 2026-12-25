@@ -1051,13 +1051,19 @@ fn create_view() -> Option<panes::FolderView> {
     }
 }
 
-/// Inserts a tab for `view` right of the active one, without switching to it. Returns its index.
-fn insert(view: panes::FolderView) -> Option<usize> {
+/// Inserts a tab for `view` right of the active one, or last with `at_end`, without switching to
+/// it. Returns its index.
+fn insert(view: panes::FolderView, at_end: bool) -> Option<usize> {
     let (strip, index) = with_app(|a| {
         let from = a.tabs.active();
-        let index = a.tabs.open(TabSlot {
+        let mut index = a.tabs.open(TabSlot {
             workspace: Some(Workspace { view, other: None, split: false, right_active: false, ratio: 500 }),
         });
+        if at_end {
+            let last = a.tabs.len() - 1;
+            a.tabs.move_item(index, last);
+            index = last;
+        }
         a.tabs.select(from);
         (a.tab_strip, index)
     })?;
@@ -1065,14 +1071,16 @@ fn insert(view: panes::FolderView) -> Option<usize> {
     Some(index)
 }
 
+/// Opens `dir` in a new tab right of the active one; without one, a blank new tab at the end.
 pub(super) fn new_tab(dir: Option<PathBuf>) {
+    let at_end = dir.is_none();
     if let Some(device) = dir.as_ref().filter(|p| crate::places::is_shell_device(p)) {
         super::go(device.clone());
         return;
     }
     let dir = dir.or_else(new_tab_folder);
     let Some(view) = create_view() else { return };
-    let Some(index) = insert(view) else { return };
+    let Some(index) = insert(view, at_end) else { return };
     switch_to(index);
     if let Some(dir) = dir {
         super::go(dir);
@@ -1105,7 +1113,7 @@ pub(super) fn open_in_background(dir: PathBuf) {
     }
     let Some(mut view) = create_view() else { return };
     let job = view.browser.go(dir);
-    if insert(view).is_some() {
+    if insert(view, false).is_some() {
         super::spawn_list(job);
         refresh();
     }
@@ -1119,6 +1127,7 @@ fn saved_tab(index: usize) -> Option<crate::settings::SavedTab> {
             None => (&a.view, a.other.as_ref(), a.split_view, a.right_active, a.pane_ratio),
         };
         let (back, forward) = view.browser.saved_history();
+        let (other_back, other_forward) = other.map(|v| v.browser.saved_history()).unwrap_or_default();
         Some(crate::settings::SavedTab {
             folder: view.browser.requested_location().map(|l| l.dir).unwrap_or_default(),
             other: other.and_then(|v| v.browser.requested_location().map(|l| l.dir)),
@@ -1127,6 +1136,8 @@ fn saved_tab(index: usize) -> Option<crate::settings::SavedTab> {
             ratio,
             back,
             forward,
+            other_back,
+            other_forward,
         })
     })
     .flatten()
@@ -1149,7 +1160,12 @@ fn apply_split(tab: &crate::settings::SavedTab) {
         if with_app(|a| a.other.is_none()) == Some(true) {
             panes::toggle();
         }
-        if let Some(job) = with_app(|a| a.other.as_mut().map(|v| v.browser.go(dir.clone()))).flatten() {
+        let job = with_app(|a| {
+            let b = &mut a.other.as_mut()?.browser;
+            b.restore_history(&tab.other_back, &tab.other_forward);
+            Some(b.go(dir.clone()))
+        });
+        if let Some(job) = job.flatten() {
             super::spawn_list(job);
         }
     }

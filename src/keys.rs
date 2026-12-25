@@ -110,13 +110,18 @@ pub fn bindings(commands: &[(&str, usize)]) -> Arc<Vec<Binding>> {
     if let Some(loaded) = LOADED.read().unwrap_or_else(|e| e.into_inner()).clone() {
         return loaded;
     }
+    // Held while reading, so a save meanwhile can't be hidden by the older text.
+    let mut loaded = LOADED.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(loaded) = loaded.clone() {
+        return loaded;
+    }
     let text = std::fs::read_to_string(crate::crash::data_dir().join("keys.txt")).unwrap_or_default();
     let (bindings, problems) = parse(&text, commands);
     for p in problems {
         crate::crash::log(&p);
     }
     let bindings = Arc::new(bindings);
-    *LOADED.write().unwrap_or_else(|e| e.into_inner()) = Some(bindings.clone());
+    *loaded = Some(bindings.clone());
     bindings
 }
 
@@ -135,8 +140,9 @@ pub fn save(lines: &[(String, &str)]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let mut loaded = LOADED.write().unwrap_or_else(|e| e.into_inner());
     std::fs::write(&path, text)?;
-    *LOADED.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *loaded = None;
     Ok(())
 }
 

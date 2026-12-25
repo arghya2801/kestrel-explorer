@@ -1140,11 +1140,17 @@ fn ctrl_key(to: HWND, vk: VIRTUAL_KEY, shift: bool) {
             keys[VK_SHIFT.0 as usize] = 0x80;
         }
         SetKeyboardState(&keys).unwrap();
-        key(to, vk);
-        pump_until(Duration::from_millis(50), || false);
+        // Not through the queue, and released before pumping: real typing that reaches the test
+        // window meanwhile would combine with the keys held (a "w" closed the tab as Ctrl+W).
+        let msg = MSG { hwnd: to, message: WM_KEYDOWN, wParam: WPARAM(vk.0 as usize), ..Default::default() };
+        if !ui::translate(&msg) {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
         keys[VK_CONTROL.0 as usize] = 0;
         keys[VK_SHIFT.0 as usize] = 0;
         SetKeyboardState(&keys).unwrap();
+        pump_until(Duration::from_millis(50), || false);
     }
 }
 
@@ -1192,7 +1198,7 @@ fn tabs_keep_their_own_folders() {
     let sub_name = format!("sub · {}", t.0.file_name().unwrap().to_string_lossy());
     assert_eq!(tab_labels(hwnd), std::slice::from_ref(&root_name));
 
-    ctrl_key(list, VK_T, false);
+    ctrl_key(list, VK_K, true);
     assert!(
         pump_until(WAIT, || tab_labels(hwnd).len() == 2 && rows(ui::active_list().unwrap()) == root_rows),
         "{:?}",
@@ -1237,7 +1243,7 @@ fn middle_click_closes_the_tab_under_the_cursor() {
     std::fs::create_dir(t.0.join("sub")).unwrap();
     let hwnd = open(&t.0);
     assert!(pump_until(WAIT, || rows(ui::active_list().unwrap()) == ["sub"]));
-    ctrl_key(ui::active_list().unwrap(), VK_T, false);
+    ctrl_key(ui::active_list().unwrap(), VK_K, true);
     assert!(pump_until(WAIT, || tab_labels(hwnd).len() == 2));
     activate(hwnd, ui::active_list().unwrap(), 0);
     assert!(pump_until(WAIT, || tab_labels(hwnd)
@@ -1378,7 +1384,7 @@ fn plus_button_and_ctrl_shift_k_open_tabs() {
     assert!(unsafe { GetWindowLongW(plus, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0);
     unsafe { SendMessageW(plus, BM_CLICK, None, None) };
     assert!(pump_until(WAIT, || tab_labels(hwnd).len() == 2));
-    activate(hwnd, ui::active_list().unwrap(), 0);
+    navigate_to(hwnd, &t.0.join("sub"));
     assert!(pump_until(WAIT, || tab_labels(hwnd)
         .get(1)
         .is_some_and(|l| l == &format!("sub · {}", t.0.file_name().unwrap().to_string_lossy()))));
@@ -1876,6 +1882,8 @@ fn session_restores_tabs_and_both_folders() {
                 ratio: 620,
                 back: Vec::new(),
                 forward: Vec::new(),
+                other_back: vec![t.0.join("three")],
+                other_forward: Vec::new(),
             },
             SavedTab {
                 folder: t.0.join("three"),
@@ -1885,6 +1893,8 @@ fn session_restores_tabs_and_both_folders() {
                 ratio: 500,
                 back: vec![t.0.join("one")],
                 forward: vec![t.0.join("two")],
+                other_back: Vec::new(),
+                other_forward: Vec::new(),
             },
         ],
         active_tab: 0,
@@ -1906,6 +1916,7 @@ fn session_restores_tabs_and_both_folders() {
     assert_eq!(saved.tabs[0].folder, t.0.join("two"));
     assert_eq!(saved.tabs[0].other, Some(t.0.join("one")));
     assert_eq!(saved.tabs[0].ratio, 620);
+    assert_eq!(saved.tabs[0].back, [t.0.join("three")], "the second pane's history follows it");
     assert_eq!(
         (saved.tabs[1].back.clone(), saved.tabs[1].forward.clone()),
         (vec![t.0.join("one")], vec![t.0.join("two")])
@@ -2132,13 +2143,15 @@ fn quick_access_pins_folders_and_takes_out_known_ones() {
         tv_children(tree, group).into_iter().map(|c| c.0).collect()
     };
     let desktop_name = quick()[0].clone();
+    // The title names the folder shown; the address bar already has a path while it loads.
+    let opened = |dir: &Path| pump_until(WAIT, || window_text_of(hwnd).contains(&*dir.to_string_lossy()));
     // The selected folder, from the list's right-click menu.
     select_row(list, 0);
     command(hwnd, ui::CMD_PIN);
     assert!(quick().contains(&"work".to_string()), "{:?}", quick());
     // A second folder of the same name: both show their parent.
     navigate_to(hwnd, &t.0.join("b"));
-    assert!(pump_until(WAIT, || rows(list) == ["work"]));
+    assert!(opened(&t.0.join("b")) && rows(list) == ["work"]);
     select_row(list, 0);
     command(hwnd, ui::CMD_PIN);
     let names = quick();
@@ -2152,7 +2165,7 @@ fn quick_access_pins_folders_and_takes_out_known_ones() {
     // A known folder can be taken out, and put back.
     let desktop = places::known_folders()[0].1.clone();
     navigate_to(hwnd, &desktop);
-    assert!(pump_until(WAIT, || ui_dir(hwnd) == desktop.display().to_string()));
+    assert!(opened(&desktop), "{}", window_text_of(hwnd));
     command(hwnd, ui::toolbar::PIN);
     assert!(!quick().contains(&desktop_name), "{:?}", quick());
     command(hwnd, ui::toolbar::PIN);
@@ -2160,7 +2173,8 @@ fn quick_access_pins_folders_and_takes_out_known_ones() {
     close(hwnd);
     let saved = ui::take_final_settings().unwrap();
     assert!(saved.pins.is_empty() && saved.unpinned.is_empty(), "{:?} {:?}", saved.pins, saved.unpinned);
-    assert!(pump_until(WAIT, || ui::running_operations() == 0));
+    // Six saves, each flushed to disk: slow on a busy machine.
+    assert!(pump_until(Duration::from_secs(60), || ui::running_operations() == 0));
 }
 
 /// The folder in the address bar.
@@ -2427,6 +2441,73 @@ fn split_tabs_keep_their_name_and_duplicate_with_both_panes() {
         }),
         "duplicate lost the second pane"
     );
+    close(hwnd);
+}
+
+#[test]
+fn a_new_tab_opens_last_on_this_pc_and_a_duplicate_beside_its_tab() {
+    let t = TempDir::new("new-tab-end");
+    for name in ["a", "b"] {
+        std::fs::create_dir(t.0.join(name)).unwrap();
+    }
+    let hwnd = open(&t.0.join("a"));
+    let names =
+        || tab_labels(hwnd).iter().map(|l| l.split(" · ").next().unwrap().to_string()).collect::<Vec<_>>();
+    ctrl_key(ui::active_list().unwrap(), VK_T, false);
+    assert!(pump_until(WAIT, || names() == ["a", "This PC"]), "{:?}", names());
+    navigate_to(hwnd, &t.0.join("b"));
+    assert!(pump_until(WAIT, || names() == ["a", "b"]), "{:?}", names());
+    ctrl_key(ui::active_list().unwrap(), VK_1, false);
+    assert!(pump_until(WAIT, || ui_dir(hwnd).ends_with("a")));
+    ctrl_key(ui::active_list().unwrap(), VK_K, true);
+    assert!(pump_until(WAIT, || names() == ["a", "a", "b"]), "{:?}", names());
+    ctrl_key(ui::active_list().unwrap(), VK_T, false);
+    assert!(pump_until(WAIT, || names() == ["a", "a", "b", "This PC"]), "{:?}", names());
+    close(hwnd);
+}
+
+#[test]
+fn a_duplicated_tab_keeps_both_panes_history() {
+    let _desktop = desktop();
+    let t = TempDir::new("duplicate-history");
+    for name in ["one", "two", "three", "four"] {
+        std::fs::create_dir(t.0.join(name)).unwrap();
+        std::fs::write(t.0.join(name).join(format!("{name}.txt")), "").unwrap();
+    }
+    let hwnd = open(&t.0.join("one"));
+    let left = list_of(hwnd);
+    assert!(pump_until(WAIT, || rows(left) == ["one.txt"]));
+    navigate_to(hwnd, &t.0.join("two"));
+    assert!(pump_until(WAIT, || rows(left) == ["two.txt"]));
+    command(hwnd, ui::toolbar::DUPLICATE_TAB);
+    let copy = ui::active_list().unwrap();
+    assert!(copy != left && pump_until(WAIT, || rows(copy) == ["two.txt"]));
+    alt_key(copy, VK_LEFT);
+    assert!(pump_until(WAIT, || rows(copy) == ["one.txt"]), "Back in the copy: {:?}", rows(copy));
+    alt_key(copy, VK_RIGHT);
+    assert!(pump_until(WAIT, || rows(copy) == ["two.txt"]));
+
+    // Split the copy, give its second pane a history too, and duplicate that.
+    let before = lists_in(hwnd);
+    command(hwnd, ui::toolbar::SPLIT);
+    let right = lists_in(hwnd).into_iter().find(|l| !before.contains(l)).unwrap();
+    key(copy, VK_F6);
+    assert!(pump_until(WAIT, || ui::active_list() == Some(right)));
+    navigate_to(hwnd, &t.0.join("three"));
+    assert!(pump_until(WAIT, || rows(right) == ["three.txt"]));
+    navigate_to(hwnd, &t.0.join("four"));
+    assert!(pump_until(WAIT, || rows(right) == ["four.txt"]));
+    key(right, VK_F6);
+    assert!(pump_until(WAIT, || ui::active_list() == Some(copy)));
+    let before = lists_in(hwnd);
+    command(hwnd, ui::toolbar::DUPLICATE_TAB);
+    let is_new_right = |l: &HWND| !before.contains(l) && rows(*l) == ["four.txt"];
+    assert!(pump_until(WAIT, || lists_in(hwnd).iter().any(is_new_right)));
+    let new_right = lists_in(hwnd).into_iter().find(is_new_right).unwrap();
+    key(ui::active_list().unwrap(), VK_F6);
+    assert!(pump_until(WAIT, || ui::active_list() == Some(new_right)));
+    alt_key(new_right, VK_LEFT);
+    assert!(pump_until(WAIT, || rows(new_right) == ["three.txt"]), "second pane: {:?}", rows(new_right));
     close(hwnd);
 }
 

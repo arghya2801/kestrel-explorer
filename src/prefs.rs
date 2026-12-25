@@ -29,8 +29,8 @@ pub enum Terminal {
 /// Where a new tab opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NewTab {
-    #[default]
     CurrentFolder,
+    #[default]
     ThisPc,
     UserFolder,
     Downloads,
@@ -101,7 +101,7 @@ impl Default for Prefs {
             toolbar_labels: true,
             status_bar: true,
             full_path_title: true,
-            new_tab: NewTab::CurrentFolder,
+            new_tab: NewTab::ThisPc,
             tab_close: TabClose::ActiveAndHovered,
             last_tab_closes_window: false,
             sidebar_quick_access: true,

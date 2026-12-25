@@ -24,13 +24,20 @@ pub fn guard<T>(f: impl FnOnce() -> T) -> Option<T> {
 
 /// Settings, session and logs: %LOCALAPPDATA%\Kestrel, or beside the executable in portable mode.
 pub fn data_dir() -> PathBuf {
-    static PORTABLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    let portable = PORTABLE.get_or_init(|| std::env::current_exe().ok().and_then(|exe| portable_dir(&exe)));
-    if let Some(dir) = portable {
+    if let Some(dir) = portable() {
         return dir.clone();
     }
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("Kestrel")
+}
+
+fn portable() -> Option<&'static PathBuf> {
+    static PORTABLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PORTABLE.get_or_init(|| std::env::current_exe().ok().and_then(|exe| portable_dir(&exe))).as_ref()
+}
+
+pub fn is_portable() -> bool {
+    portable().is_some()
 }
 
 /// Portable mode: a file named `portable` beside the executable keeps data in `KestrelData` there.

@@ -6,6 +6,16 @@ Add a line under **Unreleased** with each change. When cutting a release, rename
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-25
+
+### Changed
+- New tab opens at the end of the tab strip, on This PC. If you already use Kestrel, your saved choice of folder stays; change it in Settings > Tabs > New tabs open. Duplicate tab still opens beside its tab, on the same folders. (#48)
+
+### Fixed
+- A split tab's second pane lost its Back and Forward history when the tab was duplicated or reopened, and after a restart. (#48, #41)
+- Portable mode copied old File Explorer Pro settings on its first run. (#43)
+- Key bindings saved while keys.txt was being read could be ignored until the next save.
+
 ## [1.5.0] - 2026-12-04
 
 ### Added

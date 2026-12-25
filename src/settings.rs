@@ -203,7 +203,12 @@ impl Settings {
                 // Follows its tab's line; older versions ignore it.
                 "tab_history" => {
                     if let Some(tab) = s.tabs.last_mut() {
-                        tab.parse_history(value);
+                        (tab.back, tab.forward) = parse_history(value);
+                    }
+                }
+                "tab_other_history" => {
+                    if let Some(tab) = s.tabs.last_mut() {
+                        (tab.other_back, tab.other_forward) = parse_history(value);
                     }
                 }
                 "active_tab" => s.active_tab = value.parse().unwrap_or(0),
@@ -277,8 +282,11 @@ impl Settings {
         out += &format!("active_tab={}\n", self.active_tab);
         for tab in &self.tabs {
             out += &format!("tab={}\n", tab.text());
-            if let Some(history) = tab.history_text() {
+            if let Some(history) = history_text(&tab.back, &tab.forward) {
                 out += &format!("tab_history={history}\n");
+            }
+            if let Some(history) = history_text(&tab.other_back, &tab.other_forward) {
+                out += &format!("tab_other_history={history}\n");
             }
         }
         out
@@ -288,8 +296,12 @@ impl Settings {
         crate::crash::data_dir().join("settings.txt")
     }
 
-    /// Settings saved before the app was renamed (from "File Explorer Pro").
+    /// Settings saved before the app was renamed (from "File Explorer Pro"). Portable mode
+    /// starts fresh instead of reading an installed copy's.
     pub fn old_file() -> Option<PathBuf> {
+        if crate::crash::is_portable() {
+            return None;
+        }
         let base = std::env::var_os("LOCALAPPDATA")?;
         Some(PathBuf::from(base).join("FileExplorerPro").join("settings.txt"))
     }
@@ -434,6 +446,8 @@ mod tests {
                 ratio: 600,
                 back: vec![PathBuf::from(r"C:\older"), PathBuf::from("This PC")],
                 forward: vec![PathBuf::from(r"\\server\share;x")],
+                other_back: vec![PathBuf::from(r"D:\older")],
+                other_forward: vec![PathBuf::from(r"D:\newer")],
             }],
             active_tab: 0,
             pins: vec![PathBuf::from(r"C:\pinned,=Ü")],
@@ -494,6 +508,8 @@ mod tests {
             ratio: 500,
             back: (0..25).map(|i| PathBuf::from(format!(r"C:\{i}"))).collect(),
             forward: Vec::new(),
+            other_back: Vec::new(),
+            other_forward: Vec::new(),
         };
         let s = Settings::parse(&Settings { tabs: vec![tab], ..Default::default() }.to_text());
         assert_eq!(s.tabs[0].back.len(), HISTORY_KEPT);
@@ -563,9 +579,12 @@ pub struct SavedTab {
     /// The first pane's Back and Forward folders, nearest last.
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
+    /// The second pane's.
+    pub other_back: Vec<PathBuf>,
+    pub other_forward: Vec<PathBuf>,
 }
 
-/// Back and Forward entries kept per tab across restarts.
+/// Back and Forward entries kept per pane across restarts.
 const HISTORY_KEPT: usize = 20;
 
 // Encode UTF-16 units so commas, line breaks and unpaired surrogates round-trip.
@@ -589,6 +608,23 @@ fn decode_path(text: &str) -> Option<PathBuf> {
     }
     Some(std::ffi::OsString::from_wide(&units).into())
 }
+/// `back,forward`, each a `;`-separated list of encoded paths.
+fn parse_history(text: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let paths = |list: &str| list.split(';').filter_map(decode_path).filter(|p| rememberable(p)).collect();
+    text.split_once(',').map(|(back, forward)| (paths(back), paths(forward))).unwrap_or_default()
+}
+fn history_text(back: &[PathBuf], forward: &[PathBuf]) -> Option<String> {
+    let paths = |list: &[PathBuf]| {
+        let list: Vec<_> = list.iter().filter(|p| rememberable(p)).collect();
+        list[list.len().saturating_sub(HISTORY_KEPT)..]
+            .iter()
+            .map(|p| encode_path(p))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    let (back, forward) = (paths(back), paths(forward));
+    (!back.is_empty() || !forward.is_empty()).then(|| format!("{back},{forward}"))
+}
 impl SavedTab {
     fn parse(text: &str) -> Option<Self> {
         let parts: Vec<_> = text.split(',').collect();
@@ -605,27 +641,9 @@ impl SavedTab {
             other,
             back: Vec::new(),
             forward: Vec::new(),
+            other_back: Vec::new(),
+            other_forward: Vec::new(),
         })
-    }
-    /// `back,forward`, each a `;`-separated list of encoded paths.
-    fn parse_history(&mut self, text: &str) {
-        let paths =
-            |list: &str| list.split(';').filter_map(decode_path).filter(|p| rememberable(p)).collect();
-        if let Some((back, forward)) = text.split_once(',') {
-            (self.back, self.forward) = (paths(back), paths(forward));
-        }
-    }
-    fn history_text(&self) -> Option<String> {
-        let paths = |list: &[PathBuf]| {
-            let list: Vec<_> = list.iter().filter(|p| rememberable(p)).collect();
-            list[list.len().saturating_sub(HISTORY_KEPT)..]
-                .iter()
-                .map(|p| encode_path(p))
-                .collect::<Vec<_>>()
-                .join(";")
-        };
-        let (back, forward) = (paths(&self.back), paths(&self.forward));
-        (!back.is_empty() || !forward.is_empty()).then(|| format!("{back},{forward}"))
     }
     fn text(&self) -> String {
         format!(
