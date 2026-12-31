@@ -2687,6 +2687,53 @@ fn settings_hide_extensions_and_change_date_style_at_once() {
 }
 
 #[test]
+fn settings_save_on_this_pc_and_with_a_hidden_column() {
+    let _desktop = desktop();
+    let t = TempDir::new("column-widths");
+    std::fs::write(t.0.join("a.txt"), "").unwrap();
+    let hwnd = open(&t.0);
+    let list = list_of(hwnd);
+    assert!(pump_until(WAIT, || rows(list) == ["a.txt"]));
+    let widths = || -> Vec<isize> {
+        (0..4).map(|i| unsafe { SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None) }.0).collect()
+    };
+    let apply = |change: &dyn Fn(HWND)| {
+        command(hwnd, ui::toolbar::SETTINGS);
+        let dialog = unsafe { FindWindowW(w!("KestrelSettings"), None) }.unwrap();
+        change(dialog);
+        command(dialog, IDOK.0 as usize);
+        let closed = !unsafe { IsWindow(Some(dialog)) }.as_bool();
+        if !closed {
+            command(dialog, IDCANCEL.0 as usize);
+        }
+        closed
+    };
+    // Type hidden from the header menu.
+    unsafe { SendMessageW(list, LVM_SETCOLUMNWIDTH, Some(WPARAM(2)), Some(LPARAM(0))) };
+    let before = widths();
+    assert!(before[0] > 0 && before[2] == 0, "{before:?}");
+    assert!(apply(&|_| ()), "Settings refused a hidden column");
+    assert_eq!(widths(), before);
+
+    // This PC shows tiles, where the list reports every width as 0.
+    navigate_to(hwnd, Path::new("this pc"));
+    let view = || unsafe { SendMessageW(list, LVM_GETVIEW, None, None) }.0 as u32;
+    assert!(pump_until(WAIT, || view() == LV_VIEW_TILE));
+    assert!(apply(&|_| ()), "Settings refused This PC's widths");
+    let date = |dialog| unsafe { GetDlgItem(Some(dialog), 17) }.unwrap(); // COLUMN + 1
+    assert!(apply(&|dialog| type_into(date(dialog), "222")));
+    navigate_to(hwnd, &t.0);
+    assert!(pump_until(WAIT, || view() == LV_VIEW_DETAILS));
+    assert_eq!(widths(), [before[0], 222, 0, before[3]]);
+
+    navigate_to(hwnd, Path::new("this pc"));
+    assert!(pump_until(WAIT, || view() == LV_VIEW_TILE));
+    close(hwnd);
+    let saved = ui::take_final_settings().unwrap().columns;
+    assert_eq!(saved[..4], [before[0] as i32, 222, 0, before[3] as i32]);
+}
+
+#[test]
 fn the_keyboard_page_binds_a_command_to_new_keys() {
     let _desktop = desktop();
     let t = TempDir::new("prefs-keys");

@@ -793,7 +793,12 @@ fn read(hwnd: HWND) -> std::result::Result<Settings, String> {
             descending: checked(DESCENDING),
         },
         columns: (0..4)
-            .map(|i| number(COLUMN + i, "Column width", 20, 10000))
+            .map(|i| match number(COLUMN + i, "Column width", 0, 10000)? {
+                // 0 is a column hidden from the header menu; Name can't be hidden.
+                w if w >= 20 || (w == 0 && i > 0) => Ok(w),
+                _ if i == 0 => Err("Name column width must be between 20 and 10000.".to_string()),
+                _ => Err("Column width must be 0 (hidden) or between 20 and 10000.".into()),
+            })
             .collect::<std::result::Result<_, _>>()?,
         last_folder,
         window: Some((

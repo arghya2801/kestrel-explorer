@@ -129,9 +129,11 @@ impl Settings {
                         .map(|v| (v[0], v[1], v[2], v[3]))
                 }
                 "maximized" => s.maximized = flag(value).unwrap_or(false),
-                // Width 0 is a column hidden from the header menu.
+                // Width 0 is a column hidden from the header menu. Name can't be hidden: 1.5.1 and
+                // older saved every width as 0 on This PC.
                 "columns" => {
-                    s.columns = ints(value).filter(|v| v.iter().all(|&w| w >= 0)).unwrap_or_default()
+                    s.columns =
+                        ints(value).filter(|v| v[0] > 0 && v.iter().all(|&w| w >= 0)).unwrap_or_default()
                 }
                 "sort" => {
                     if let Some((k, d)) = value.split_once(',')
@@ -516,6 +518,12 @@ mod tests {
         assert_eq!(s.tabs[0].back.first(), Some(&PathBuf::from(r"C:\5")));
         assert_eq!(s.tabs[0].back.last(), Some(&PathBuf::from(r"C:\24")));
         assert!(s.tabs[0].forward.is_empty());
+    }
+
+    #[test]
+    fn all_zero_column_widths_fall_back_to_the_defaults() {
+        assert!(Settings::parse("columns=0,0,0,0,0,0").columns.is_empty());
+        assert_eq!(Settings::parse("columns=320,0,150,100").columns, [320, 0, 150, 100]);
     }
 
     #[test]

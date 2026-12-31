@@ -1890,7 +1890,18 @@ fn current_settings(hwnd: HWND) -> Option<Settings> {
             s.maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
         }
         s.columns = (0..COLUMNS.len())
-            .map(|i| SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None).0 as i32)
+            .map(|i| {
+                // From the header: outside details view (This PC's tiles) the list says 0.
+                let mut item = HDITEMW { mask: HDI_WIDTH, ..Default::default() };
+                let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as _);
+                SendMessageW(
+                    header,
+                    HDM_GETITEMW,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(&mut item as *mut _ as isize)),
+                );
+                item.cxy
+            })
             .collect();
         // Split panes narrow the Name column for now; the saved width is the unsplit one.
         if let Some(name) = with_app(|a| a.view.name_before_split).flatten()
@@ -3040,7 +3051,9 @@ fn apply_settings(hwnd: HWND, settings: Settings) {
     };
     unsafe {
         for (i, width) in settings.columns.iter().enumerate() {
-            SendMessageW(list, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(*width as isize)));
+            let item = HDITEMW { mask: HDI_WIDTH, cxy: *width, ..Default::default() };
+            let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as _);
+            SendMessageW(header, HDM_SETITEMW, Some(WPARAM(i)), Some(LPARAM(&item as *const _ as isize)));
         }
         if let Some((x, y, w, h)) = settings.window {
             let r = RECT { left: x, top: y, right: x + w, bottom: y + h };

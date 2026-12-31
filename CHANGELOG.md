@@ -6,6 +6,9 @@ Add a line under **Unreleased** with each change. When cutting a release, rename
 
 ## [Unreleased]
 
+### Fixed
+- Settings refused to save with "Column width must be between 20 and 10000" while This PC was open or a column was hidden, and closing Kestrel on This PC could bring the file list back with no columns.
+
 ## [1.5.1] - 2026-12-25
 
 ### Changed
